@@ -39,6 +39,40 @@ fn temporary_database(name: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
+fn temporary_git_repository(name: &str) -> std::path::PathBuf {
+    let path = std::env::temp_dir().join(format!("reliable-runtime-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&path);
+    std::fs::create_dir_all(path.join("src")).unwrap();
+    std::fs::write(path.join("src/allowed.rs"), "initial\n").unwrap();
+    std::fs::write(path.join("config.txt"), "initial\n").unwrap();
+    Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&path)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.email", "test@example.com"])
+        .current_dir(&path)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["config", "user.name", "Test"])
+        .current_dir(&path)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["add", "."])
+        .current_dir(&path)
+        .status()
+        .unwrap();
+    Command::new("git")
+        .args(["commit", "-qm", "initial"])
+        .current_dir(&path)
+        .status()
+        .unwrap();
+    path
+}
+
 #[test]
 fn creates_a_task_from_the_supplied_title() {
     let stdout = run(&["create", "review", "parser"]);
@@ -93,4 +127,125 @@ fn rejects_commands_outside_the_allowlist() {
 
     assert!(!success);
     assert!(stderr.contains("not allowed"));
+}
+
+#[test]
+fn records_a_successful_job_run_as_an_ordered_event_ledger() {
+    let db = temporary_database("job-ledger");
+    let created = run(&["create-job", "--db", &db, "verify", "parser"]);
+    assert!(created.contains("Created job #1"));
+
+    let started = run(&["start-run", "--db", &db, "1"]);
+    assert!(started.contains("Run #1 succeeded"));
+
+    let events = run(&["events", "--db", &db, "1"]);
+    assert!(events.contains("1 JobCreated"));
+    assert!(events.contains("2 JobStarted"));
+    assert!(events.contains("3 RunStarted"));
+    assert!(events.contains("7 JobSucceeded"));
+}
+
+#[test]
+fn rejects_a_duplicate_run_without_adding_events() {
+    let db = temporary_database("duplicate-run");
+    run(&["create-job", "--db", &db, "verify", "parser"]);
+    run(&["start-run", "--db", &db, "1"]);
+    let before = run(&["events", "--db", &db, "1"]);
+
+    let (success, _stdout, stderr) = run_with_status(&["start-run", "--db", &db, "1"]);
+    assert!(!success);
+    assert!(stderr.contains("cannot start"));
+    assert_eq!(run(&["events", "--db", &db, "1"]), before);
+}
+
+#[test]
+fn failed_run_records_step_run_and_job_failure_events() {
+    let db = temporary_database("failed-run");
+    run(&["create-job", "--db", &db, "verify", "parser"]);
+    let output = run(&["start-run", "--db", &db, "1", "--fail"]);
+    assert!(output.contains("failed"));
+    let events = run(&["events", "--db", &db, "1"]);
+    assert!(events.contains("StepFailed"));
+    assert!(events.contains("RunFailed"));
+    assert!(events.contains("JobFailed"));
+}
+
+#[test]
+fn controlled_status_persists_execution_evidence() {
+    let db = temporary_database("controlled-status");
+    let repo = std::env::current_dir().unwrap();
+    let output = run(&[
+        "controlled-status",
+        "--db",
+        &db,
+        "--repo",
+        repo.to_str().unwrap(),
+    ]);
+
+    assert!(output.contains("git status --short"));
+    let history = run(&["history", "--db", &db]);
+    assert!(history.contains("git status --short"));
+}
+
+#[test]
+fn scope_check_rejects_a_path_outside_the_allowlist() {
+    let db = temporary_database("scope");
+    let repo = temporary_git_repository("scope");
+    std::fs::write(repo.join("config.txt"), "outside scope\n").unwrap();
+    let (success, _stdout, stderr) = run_with_status(&[
+        "check-scope",
+        "--db",
+        &db,
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base",
+        "HEAD",
+        "--allow",
+        "src/",
+    ]);
+
+    assert!(!success);
+    assert!(stderr.contains("scope violation: config.txt"));
+}
+
+#[test]
+fn scope_check_accepts_an_allowed_path_and_records_the_diff() {
+    let db = temporary_database("scope-accepted");
+    let repo = temporary_git_repository("scope-accepted");
+    std::fs::write(repo.join("src/allowed.rs"), "changed\n").unwrap();
+    let output = run(&[
+        "check-scope",
+        "--db",
+        &db,
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base",
+        "HEAD",
+        "--allow",
+        "src/",
+    ]);
+
+    assert!(output.contains("Scope accepted: src/allowed.rs"));
+    assert!(run(&["history", "--db", &db]).contains("src/allowed.rs"));
+}
+
+#[test]
+fn prepare_approval_records_diff_and_test_evidence_without_approving() {
+    let db = temporary_database("approval");
+    let repo = temporary_git_repository("approval");
+    std::fs::write(repo.join("src/allowed.rs"), "changed\n").unwrap();
+    let output = run(&[
+        "prepare-approval",
+        "--db",
+        &db,
+        "--repo",
+        repo.to_str().unwrap(),
+        "--base",
+        "HEAD",
+        "--allow",
+        "src/",
+    ]);
+
+    assert!(output.contains("ApprovalRequired"));
+    assert!(run(&["approvals", "--db", &db]).contains("src/allowed.rs"));
 }
