@@ -1,5 +1,5 @@
 use reliable_coding_agent_runtime::{
-    AllowedCommand, ApprovalEvidence, CommandRecord, TaskStore, changed_paths_since,
+    AllowedCommand, ApprovalEvidence, CommandRecord, LlmCallRecord, TaskStore, changed_paths_since,
     run_allowed_command, run_git_status, usage, validate_changed_paths,
 };
 use std::env;
@@ -27,6 +27,79 @@ fn required_option(arguments: &mut Vec<String>, option: &str) -> Result<String, 
     }
     arguments.remove(position);
     Ok(arguments.remove(position))
+}
+
+fn parse<T: std::str::FromStr>(value: &str, name: &str) -> Result<T, String> {
+    value
+        .parse()
+        .map_err(|_| format!("invalid {name}: {value}"))
+}
+
+fn no_extra_arguments(arguments: &[String], command: &str) -> Result<(), String> {
+    if arguments.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("unexpected arguments for {command}"))
+    }
+}
+
+fn parse_llm_call(arguments: &[String]) -> Result<LlmCallRecord, String> {
+    let mut options = std::collections::HashMap::new();
+    let mut pairs = arguments.chunks_exact(2);
+    for pair in &mut pairs {
+        if options.insert(pair[0].as_str(), pair[1].as_str()).is_some() {
+            return Err(format!("duplicate option: {}", pair[0]));
+        }
+    }
+    if !pairs.remainder().is_empty() {
+        return Err("record-llm-call options require values".to_owned());
+    }
+    let error_kind = options
+        .remove("--error-kind")
+        .unwrap_or_default()
+        .to_owned();
+    let mut option = |flag| {
+        options
+            .remove(flag)
+            .ok_or_else(|| format!("{flag} is required"))
+    };
+    let prompt_tokens: i64 = parse(option("--prompt-tokens")?, "--prompt-tokens")?;
+    let completion_tokens: i64 = parse(option("--completion-tokens")?, "--completion-tokens")?;
+    let total_tokens = prompt_tokens
+        .checked_add(completion_tokens)
+        .ok_or_else(|| "total token count overflow".to_owned())?;
+    let call = LlmCallRecord {
+        run_id: Some(parse(option("--run-id")?, "--run-id")?),
+        step_id: Some(parse(option("--step-id")?, "--step-id")?),
+        provider: option("--provider")?.to_owned(),
+        model: option("--model")?.to_owned(),
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        ttft_ms: parse(option("--ttft-ms")?, "--ttft-ms")?,
+        latency_ms: parse(option("--latency-ms")?, "--latency-ms")?,
+        estimated_cost_usd: parse(option("--cost-usd")?, "--cost-usd")?,
+        retry_count: parse(option("--retries")?, "--retries")?,
+        fallback_used: parse(option("--fallback")?, "--fallback")?,
+        status: option("--status")?.to_owned(),
+        error_kind,
+    };
+    if !options.is_empty() {
+        return Err("unknown option for record-llm-call".to_owned());
+    }
+    if [
+        call.prompt_tokens,
+        call.completion_tokens,
+        call.ttft_ms,
+        call.latency_ms,
+        call.retry_count,
+    ]
+    .iter()
+    .any(|value| *value < 0)
+    {
+        return Err("token counts, timings, and retries must be nonnegative".to_owned());
+    }
+    Ok(call)
 }
 
 fn execute() -> Result<String, String> {
@@ -82,14 +155,13 @@ fn execute() -> Result<String, String> {
         "check-scope" => {
             let repository = required_option(&mut arguments, "--repo")?;
             let base_sha = required_option(&mut arguments, "--base")?;
-            let allowed_prefix = required_option(&mut arguments, "--allow")?;
-            if !arguments.is_empty() {
-                return Err(
-                    "check-scope accepts only --repo PATH --base SHA --allow PREFIX".to_owned(),
-                );
+            let mut allowed_prefixes = Vec::new();
+            while arguments.iter().any(|argument| argument == "--allow") {
+                allowed_prefixes.push(required_option(&mut arguments, "--allow")?);
             }
+            no_extra_arguments(&arguments, "check-scope")?;
             let paths = changed_paths_since(Path::new(&repository), &base_sha)?;
-            if let Some(path) = validate_changed_paths(&paths, &[allowed_prefix]) {
+            if let Some(path) = validate_changed_paths(&paths, &allowed_prefixes) {
                 return Err(format!("scope violation: {path}"));
             }
             let summary = paths.join(",");
@@ -122,10 +194,15 @@ fn execute() -> Result<String, String> {
                     record.stderr_summary
                 ),
             })?;
-            Ok(format!(
+            let mut output = format!(
                 "{} exit_code={} timed_out={}",
                 record.command, record.exit_code, record.timed_out
-            ))
+            );
+            if !record.stdout_summary.is_empty() {
+                output.push('\n');
+                output.push_str(&record.stdout_summary);
+            }
+            Ok(output)
         }
         "create-job" => {
             if arguments.is_empty() {
@@ -133,6 +210,53 @@ fn execute() -> Result<String, String> {
             }
             let id = store.create_job(&arguments.join(" "))?;
             Ok(format!("Created job #{id}"))
+        }
+        "begin-run" | "trace" => {
+            let [job_id] = arguments.as_slice() else {
+                return Err(format!("{command} requires a job id"));
+            };
+            let job_id = parse(job_id, "job id")?;
+            if command == "trace" {
+                return store.job_trace_json(job_id);
+            }
+            let (run_id, step_id) = store.begin_run(job_id)?;
+            Ok(format!("run_id={run_id} step_id={step_id}"))
+        }
+        "finish-run" => {
+            let [job_id, run_id, step_id, outcome] = arguments.as_slice() else {
+                return Err("finish-run requires job, run, and step ids and an outcome".to_owned());
+            };
+            let succeeded = match outcome.as_str() {
+                "--succeeded" => true,
+                "--failed" => false,
+                _ => return Err("finish-run requires --succeeded or --failed".to_owned()),
+            };
+            store.finish_run(
+                parse(job_id, "job id")?,
+                parse(run_id, "run id")?,
+                parse(step_id, "step id")?,
+                succeeded,
+            )?;
+            Ok(format!(
+                "Run #{run_id} {}",
+                if succeeded { "succeeded" } else { "failed" }
+            ))
+        }
+        "reconcile" => {
+            no_extra_arguments(&arguments, "reconcile")?;
+            let runs = store.reconcile_interrupted_runs()?;
+            Ok(format!(
+                "Reconciled {} run(s): {}",
+                runs.len(),
+                runs.iter()
+                    .map(i64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ))
+        }
+        "record-llm-call" => {
+            let id = store.record_llm_call(&parse_llm_call(&arguments)?)?;
+            Ok(format!("Recorded LLM call #{id}"))
         }
         "start-run" => {
             let id = arguments

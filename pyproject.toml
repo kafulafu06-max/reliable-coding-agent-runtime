@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "reliable-coding-agent-runtime"
+version = "0.2.0"
+description = "Tool-calling coding agent backed by a Rust and SQLite runtime"
+requires-python = ">=3.10"
+dependencies = ["fastapi", "uvicorn", "httpx", "pydantic"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[tool.setuptools]
+packages = ["agent", "eval"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]

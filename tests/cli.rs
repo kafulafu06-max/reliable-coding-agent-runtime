@@ -75,7 +75,21 @@ fn temporary_git_repository(name: &str) -> std::path::PathBuf {
 
 #[test]
 fn creates_a_task_from_the_supplied_title() {
-    let stdout = run(&["create", "review", "parser"]);
+    let directory = std::path::PathBuf::from(temporary_database("default-db")).with_extension("");
+    std::fs::create_dir(&directory).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_reliable-coding-agent-runtime"))
+        .args(["create", "review", "parser"])
+        .current_dir(&directory)
+        .output();
+    std::fs::remove_dir_all(&directory).unwrap();
+
+    let output = output.expect("CLI should run");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).expect("stdout should be UTF-8");
 
     assert!(stdout.contains("Created task"));
     assert!(stdout.contains("review parser"));
