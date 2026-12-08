@@ -1,9 +1,12 @@
-use rusqlite::{Connection, Transaction, TransactionBehavior, params};
+use rusqlite::{
+    Connection, ErrorCode, OptionalExtension, Transaction, TransactionBehavior, params,
+};
 use std::fmt::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TaskStatus {
@@ -122,6 +125,56 @@ pub struct ApprovalEvidence {
     pub test_summary: String,
 }
 
+pub const DEFAULT_LEASE_TTL_MS: i64 = 30_000;
+
+fn time_since_epoch() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+fn now_epoch_ms() -> i64 {
+    time_since_epoch().as_millis() as i64
+}
+
+#[cfg(unix)]
+pub fn is_process_alive(pid: i64) -> bool {
+    let Ok(pid) = i32::try_from(pid) else {
+        return false;
+    };
+    if pid <= 0 {
+        return false;
+    }
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // Signal 0 checks the process without delivering a signal.
+    let rc = unsafe { kill(pid, 0) };
+    rc == 0 || std::io::Error::last_os_error().kind() == std::io::ErrorKind::PermissionDenied
+}
+
+#[cfg(not(unix))]
+pub fn is_process_alive(_pid: i64) -> bool {
+    true
+}
+
+fn new_lease_id(worker_pid: i64) -> String {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = time_since_epoch().as_nanos();
+    let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+    format!("{worker_pid}-{nanos}-{sequence}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunLease {
+    pub run_id: i64,
+    pub step_id: i64,
+    pub worker_pid: i64,
+    pub lease_id: String,
+    pub heartbeat_at: i64,
+    pub lease_expires_at: i64,
+}
+
 pub struct TaskStore {
     connection: Connection,
 }
@@ -129,6 +182,26 @@ pub struct TaskStore {
 impl TaskStore {
     pub fn open(path: &str) -> Result<Self, String> {
         let mut connection = Connection::open(path).map_err(|error| error.to_string())?;
+        connection
+            .execute_batch("PRAGMA busy_timeout = 5000;")
+            .map_err(|error| error.to_string())?;
+        let wal_deadline = Instant::now() + Duration::from_millis(5000);
+        loop {
+            match connection.execute_batch("PRAGMA journal_mode = WAL;") {
+                Ok(()) => break,
+                // SQLite may skip the busy handler while upgrading a lock to change journal mode.
+                Err(error)
+                    if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy)
+                        && Instant::now() < wal_deadline =>
+                {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => return Err(format!("cannot enable WAL: {error}")),
+            }
+        }
+        connection
+            .execute_batch("PRAGMA synchronous = NORMAL;")
+            .map_err(|error| error.to_string())?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
@@ -160,7 +233,11 @@ impl TaskStore {
                 CREATE TABLE IF NOT EXISTS runs (
                     id INTEGER PRIMARY KEY,
                     job_id INTEGER NOT NULL,
-                    status TEXT NOT NULL
+                    status TEXT NOT NULL,
+                    worker_pid INTEGER,
+                    lease_id TEXT,
+                    heartbeat_at INTEGER,
+                    lease_expires_at INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS steps (
                     id INTEGER PRIMARY KEY,
@@ -211,10 +288,25 @@ impl TaskStore {
                 ",
             )
             .map_err(|error| error.to_string())?;
-        migrate_columns(&transaction, "execution_records", &["run_id", "step_id"])
+        migrate_columns(
+            &transaction,
+            "execution_records",
+            &[("run_id", "INTEGER"), ("step_id", "INTEGER")],
+        )
+        .map_err(|error| error.to_string())?;
+        migrate_columns(&transaction, "approval_evidence", &[("run_id", "INTEGER")])
             .map_err(|error| error.to_string())?;
-        migrate_columns(&transaction, "approval_evidence", &["run_id"])
-            .map_err(|error| error.to_string())?;
+        migrate_columns(
+            &transaction,
+            "runs",
+            &[
+                ("worker_pid", "INTEGER"),
+                ("lease_id", "TEXT"),
+                ("heartbeat_at", "INTEGER"),
+                ("lease_expires_at", "INTEGER"),
+            ],
+        )
+        .map_err(|error| error.to_string())?;
         transaction.commit().map_err(|error| error.to_string())?;
         Ok(Self { connection })
     }
@@ -245,13 +337,55 @@ impl TaskStore {
         if status != "Queued" {
             return Err(format!("cannot start job #{job_id} from {status}"));
         }
-        let (run_id, step_id) = start_run_rows(&tx, job_id).map_err(|error| error.to_string())?;
-        finish_run_rows(&tx, job_id, run_id, step_id, !fail)?;
+        let (run_id, step_id) =
+            start_run_rows(&tx, job_id, None).map_err(|error| error.to_string())?;
+        finish_run_rows(&tx, job_id, run_id, step_id, None, !fail)?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(run_id)
     }
 
     pub fn begin_run(&mut self, job_id: i64) -> Result<(i64, i64), String> {
+        let tx = self.begin_run_transaction(job_id)?;
+        let ids = start_run_rows(&tx, job_id, None).map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(ids)
+    }
+
+    pub fn begin_run_with_lease(
+        &mut self,
+        job_id: i64,
+        worker_pid: i64,
+        lease_ttl_ms: i64,
+        lease_id: Option<&str>,
+    ) -> Result<RunLease, String> {
+        if worker_pid <= 0 || lease_ttl_ms <= 0 || lease_id == Some("") {
+            return Err(
+                "worker PID and lease TTL must be positive and lease ID must be nonempty"
+                    .to_owned(),
+            );
+        }
+        let tx = self.begin_run_transaction(job_id)?;
+        let lease_id = lease_id.map_or_else(|| new_lease_id(worker_pid), str::to_owned);
+        let heartbeat_at = now_epoch_ms();
+        let lease_expires_at = heartbeat_at.saturating_add(lease_ttl_ms);
+        let (run_id, step_id) = start_run_rows(
+            &tx,
+            job_id,
+            Some((worker_pid, &lease_id, heartbeat_at, lease_expires_at)),
+        )
+        .map_err(|error| error.to_string())?;
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(RunLease {
+            run_id,
+            step_id,
+            worker_pid,
+            lease_id,
+            heartbeat_at,
+            lease_expires_at,
+        })
+    }
+
+    fn begin_run_transaction(&mut self, job_id: i64) -> Result<Transaction<'_>, String> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -260,9 +394,38 @@ impl TaskStore {
         if !matches!(status.as_str(), "Queued" | "Uncertain") {
             return Err(format!("cannot start job #{job_id} from {status}"));
         }
-        let ids = start_run_rows(&tx, job_id).map_err(|error| error.to_string())?;
+        Ok(tx)
+    }
+
+    pub fn renew_lease(
+        &mut self,
+        run_id: i64,
+        lease_id: &str,
+        lease_ttl_ms: i64,
+    ) -> Result<i64, String> {
+        if lease_id.is_empty() || lease_ttl_ms <= 0 {
+            return Err("lease ID must be nonempty and lease TTL must be positive".to_owned());
+        }
+        let tx = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|error| error.to_string())?;
+        let now = now_epoch_ms();
+        let expires_at = now.saturating_add(lease_ttl_ms);
+        let updated = tx
+            .execute(
+                "UPDATE runs SET heartbeat_at = ?1, lease_expires_at = ?2
+             WHERE id = ?3 AND status = 'Running' AND lease_id = ?4",
+                params![now, expires_at, run_id, lease_id],
+            )
+            .map_err(|error| error.to_string())?;
+        if updated != 1 {
+            return Err(format!(
+                "cannot renew run #{run_id}: lease mismatch or run no longer Running"
+            ));
+        }
         tx.commit().map_err(|error| error.to_string())?;
-        Ok(ids)
+        Ok(expires_at)
     }
 
     pub fn finish_run(
@@ -272,20 +435,40 @@ impl TaskStore {
         step_id: i64,
         succeeded: bool,
     ) -> Result<(), String> {
+        self.finish_run_with_lease(job_id, run_id, step_id, None, succeeded)
+    }
+
+    pub fn finish_run_with_lease(
+        &mut self,
+        job_id: i64,
+        run_id: i64,
+        step_id: i64,
+        lease_id: Option<&str>,
+        succeeded: bool,
+    ) -> Result<(), String> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        finish_run_rows(&tx, job_id, run_id, step_id, succeeded)?;
+        finish_run_rows(&tx, job_id, run_id, step_id, lease_id, succeeded)?;
         tx.commit().map_err(|error| error.to_string())
     }
 
     pub fn reconcile_interrupted_runs(&mut self) -> Result<Vec<i64>, String> {
+        self.reconcile_stale_runs(None, false)
+    }
+
+    pub fn reconcile_stale_runs(
+        &mut self,
+        now_ms: Option<i64>,
+        force_all: bool,
+    ) -> Result<Vec<i64>, String> {
         let tx = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|error| error.to_string())?;
-        let reconciled = reconcile_rows(&tx).map_err(|error| error.to_string())?;
+        let reconciled = reconcile_rows(&tx, now_ms.unwrap_or_else(now_epoch_ms), force_all)
+            .map_err(|error| error.to_string())?;
         tx.commit().map_err(|error| error.to_string())?;
         Ok(reconciled)
     }
@@ -419,12 +602,27 @@ impl TaskStore {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .map_err(|error| format!("cannot trace job #{job_id}: {error}"))?;
-        let runs = status_rows(
-            &tx,
-            "SELECT id, status FROM runs WHERE job_id = ?1 ORDER BY id",
-            job_id,
-        )
-        .map_err(|error| error.to_string())?;
+        let runs = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT id, status, worker_pid, lease_id, heartbeat_at, lease_expires_at
+                 FROM runs WHERE job_id = ?1 ORDER BY id",
+                )
+                .map_err(|error| error.to_string())?;
+            statement
+                .query_map([job_id], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, Option<i64>>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                    ))
+                })
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                .map_err(|error| error.to_string())?
+        };
         let events = json_array(self.list_job_events(job_id)?.iter().map(|event| {
             format!(
                 r#"{{"sequence":{},"kind":{}}}"#,
@@ -435,7 +633,7 @@ impl TaskStore {
         let mut run_items = Vec::new();
         let mut executions = Vec::new();
         let mut llm_calls = Vec::new();
-        for (run_id, status) in runs {
+        for (run_id, status, worker_pid, lease_id, heartbeat_at, expires_at) in runs {
             let steps = status_rows(
                 &tx,
                 "SELECT id, status FROM steps WHERE run_id = ?1 ORDER BY id",
@@ -447,8 +645,14 @@ impl TaskStore {
                     format!(r#"{{"id":{id},"status":{}}}"#, json_string(status))
                 }));
             run_items.push(format!(
-                r#"{{"id":{run_id},"status":{},"steps":{steps}}}"#,
-                json_string(&status)
+                r#"{{"id":{},"status":{},"worker_pid":{},"lease_id":{},"heartbeat_at":{},"lease_expires_at":{},"steps":{}}}"#,
+                run_id,
+                json_string(&status),
+                json_id(worker_pid),
+                lease_id.as_deref().map_or_else(|| "null".to_owned(), json_string),
+                json_id(heartbeat_at),
+                json_id(expires_at),
+                steps,
             ));
             executions.extend(
                 self.list_execution_records(Some(run_id))?
@@ -652,19 +856,23 @@ impl TaskStore {
     }
 }
 
-fn migrate_columns(tx: &Transaction<'_>, table: &str, columns: &[&str]) -> rusqlite::Result<()> {
+fn migrate_columns(
+    tx: &Transaction<'_>,
+    table: &str,
+    columns: &[(&str, &str)],
+) -> rusqlite::Result<()> {
     let mut statement = tx.prepare(&format!("PRAGMA table_info({table})"))?;
     let existing = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     drop(statement);
-    for column in columns {
+    for (column, sql_type) in columns {
         if !existing
             .iter()
             .any(|name| name.eq_ignore_ascii_case(column))
         {
             tx.execute(
-                &format!("ALTER TABLE {table} ADD COLUMN {column} INTEGER"),
+                &format!("ALTER TABLE {table} ADD COLUMN {column} {sql_type}"),
                 [],
             )?;
         }
@@ -696,12 +904,21 @@ fn job_status(tx: &Transaction<'_>, job_id: i64) -> Result<String, String> {
     .map_err(|error| format!("cannot start job #{job_id}: {error}"))
 }
 
-fn start_run_rows(tx: &Transaction<'_>, job_id: i64) -> rusqlite::Result<(i64, i64)> {
+fn start_run_rows(
+    tx: &Transaction<'_>,
+    job_id: i64,
+    lease: Option<(i64, &str, i64, i64)>,
+) -> rusqlite::Result<(i64, i64)> {
     tx.execute("UPDATE jobs SET status = 'Running' WHERE id = ?1", [job_id])?;
     append_event(tx, job_id, "JobStarted")?;
+    let (worker_pid, lease_id, heartbeat_at, expires_at) = lease
+        .map_or((None, None, None, None), |(pid, id, heartbeat, expires)| {
+            (Some(pid), Some(id), Some(heartbeat), Some(expires))
+        });
     tx.execute(
-        "INSERT INTO runs (job_id, status) VALUES (?1, 'Running')",
-        [job_id],
+        "INSERT INTO runs (job_id, status, worker_pid, lease_id, heartbeat_at, lease_expires_at)
+         VALUES (?1, 'Running', ?2, ?3, ?4, ?5)",
+        params![job_id, worker_pid, lease_id, heartbeat_at, expires_at],
     )?;
     let run_id = tx.last_insert_rowid();
     append_event(tx, job_id, "RunStarted")?;
@@ -719,23 +936,26 @@ fn finish_run_rows(
     job_id: i64,
     run_id: i64,
     step_id: i64,
+    lease_id: Option<&str>,
     succeeded: bool,
 ) -> Result<(), String> {
-    let running: bool = tx
+    let stored_lease: Option<Option<String>> = tx
         .query_row(
-            "SELECT EXISTS (
-             SELECT 1 FROM jobs j JOIN runs r ON r.job_id = j.id JOIN steps s ON s.run_id = r.id
+            "SELECT r.lease_id FROM jobs j JOIN runs r ON r.job_id = j.id JOIN steps s ON s.run_id = r.id
              WHERE j.id = ?1 AND r.id = ?2 AND s.id = ?3
-               AND j.status = 'Running' AND r.status = 'Running' AND s.status = 'Running'
-         )",
+               AND j.status = 'Running' AND r.status = 'Running' AND s.status = 'Running'",
             params![job_id, run_id, step_id],
             |row| row.get(0),
         )
+        .optional()
         .map_err(|error| error.to_string())?;
-    if !running {
+    let Some(stored_lease) = stored_lease else {
         return Err(format!(
             "job #{job_id}, run #{run_id}, and step #{step_id} must belong together and be Running"
         ));
+    };
+    if stored_lease.as_deref() != lease_id {
+        return Err(format!("cannot finish run #{run_id}: lease mismatch"));
     }
     let status = if succeeded { "Succeeded" } else { "Failed" };
     for (table, id, entity) in [
@@ -754,14 +974,32 @@ fn finish_run_rows(
     Ok(())
 }
 
-fn reconcile_rows(tx: &Transaction<'_>) -> rusqlite::Result<Vec<i64>> {
-    let mut statement =
-        tx.prepare("SELECT id, job_id FROM runs WHERE status = 'Running' ORDER BY id")?;
+fn reconcile_rows(tx: &Transaction<'_>, now: i64, force_all: bool) -> rusqlite::Result<Vec<i64>> {
+    let mut statement = tx.prepare(
+        "SELECT id, job_id, worker_pid, lease_id, lease_expires_at
+         FROM runs WHERE status = 'Running' ORDER BY id",
+    )?;
     let running = statement
-        .query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<i64>>(4)?,
+            ))
+        })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut reconciled = Vec::new();
-    for (run_id, job_id) in running {
+    for (run_id, job_id, worker_pid, lease_id, expires_at) in running {
+        let unleased = worker_pid.is_none() && lease_id.is_none() && expires_at.is_none();
+        let stale = force_all
+            || unleased
+            || expires_at.is_some_and(|expiry| expiry <= now)
+            || worker_pid.is_some_and(|pid| !is_process_alive(pid));
+        if !stale {
+            continue;
+        }
         tx.execute(
             "UPDATE steps SET status = 'Uncertain' WHERE run_id = ?1 AND status = 'Running'",
             [run_id],
@@ -1028,9 +1266,10 @@ pub fn usage() -> &'static str {
   reliable-coding-agent-runtime create-job <title> [--db PATH]
   reliable-coding-agent-runtime start-run <job_id> [--fail] [--db PATH]
   reliable-coding-agent-runtime events <job_id> [--db PATH]
-  reliable-coding-agent-runtime begin-run <job_id> [--db PATH]
-  reliable-coding-agent-runtime finish-run <job_id> <run_id> <step_id> (--succeeded | --failed) [--db PATH]
-  reliable-coding-agent-runtime reconcile [--db PATH]
+  reliable-coding-agent-runtime begin-run <job_id> [--worker-pid PID] [--lease-ttl-ms MS] [--lease-id ID] [--db PATH]
+  reliable-coding-agent-runtime heartbeat <run_id> --lease-id ID [--lease-ttl-ms MS] [--db PATH]
+  reliable-coding-agent-runtime finish-run <job_id> <run_id> <step_id> (--succeeded | --failed) [--lease-id ID] [--db PATH]
+  reliable-coding-agent-runtime reconcile [--force] [--db PATH]
   reliable-coding-agent-runtime record-llm-call --run-id N --step-id N --provider P --model M --prompt-tokens N --completion-tokens N --ttft-ms N --latency-ms N --cost-usd F --retries N --fallback (true|false) --status S [--error-kind E] [--db PATH]
   reliable-coding-agent-runtime trace <job_id> [--db PATH]"
 }

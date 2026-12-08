@@ -29,6 +29,7 @@ class LlmResponse:
     fallback_used: bool = False
     status: str = "succeeded"
     error_kind: str = ""
+    reasoning_content: str = ""
 
 
 class _CallError(Exception):
@@ -141,9 +142,11 @@ class LlmClient:
                     response.read()
                     result, usage = self._read_message(response.json(), model, started)
                 result.prompt_tokens = _usage_count(usage, "prompt_tokens", _estimated_tokens([messages, tools]))
+                completion_parts = [result.content, result.tool_calls]
+                if result.reasoning_content:
+                    completion_parts.append(result.reasoning_content)
                 result.completion_tokens = _usage_count(
-                    usage, "completion_tokens", _estimated_tokens([result.content, result.tool_calls])
-                    if result.content or result.tool_calls else 0,
+                    usage, "completion_tokens", _estimated_tokens(completion_parts) if any(completion_parts) else 0,
                 )
                 result.total_tokens = _usage_count(
                     usage, "total_tokens", result.prompt_tokens + result.completion_tokens,
@@ -165,9 +168,11 @@ class LlmClient:
         if not isinstance(message, dict):
             raise _CallError("invalid_response")
         content = message.get("content")
+        reasoning = message.get("reasoning_content")
         raw_calls = message.get("tool_calls")
         return LlmResponse(
             content=content if isinstance(content, str) else "",
+            reasoning_content=reasoning if isinstance(reasoning, str) else "",
             tool_calls=_checked_calls(raw_calls if isinstance(raw_calls, list) else []),
             model=body["model"] if isinstance(body.get("model"), str) else model,
             ttft_ms=_elapsed_ms(started),
@@ -178,6 +183,7 @@ class LlmClient:
         result = LlmResponse(model=model)
         usage = {}
         parts = []
+        reasoning_parts = []
         calls = {}
         finished = False
         for line in response.iter_lines():
@@ -214,21 +220,27 @@ class LlmClient:
             if isinstance(content, str) and content:
                 parts.append(content)
                 event["content"] = content
+            reasoning = delta.get("reasoning_content")
+            has_reasoning = isinstance(reasoning, str) and bool(reasoning)
+            if has_reasoning:
+                reasoning_parts.append(reasoning)
             raw_calls = delta.get("tool_calls")
-            if isinstance(raw_calls, list):
+            has_tool_calls = isinstance(raw_calls, list) and bool(raw_calls)
+            if has_tool_calls:
                 indexes = []
                 for item in raw_calls:
                     if isinstance(item, dict) and _append_tool_delta(calls, item):
                         indexes.append(item["index"])
                 if indexes:
                     event["tool_call_indexes"] = indexes
+            if not result.ttft_ms and (event or has_reasoning or has_tool_calls):
+                result.ttft_ms = _elapsed_ms(started)
             if event:
-                if not result.ttft_ms:
-                    result.ttft_ms = _elapsed_ms(started)
                 yield event
         if not finished or not result.ttft_ms:
             raise _CallError("incomplete_stream", transient=True)
         result.content = "".join(parts)
+        result.reasoning_content = "".join(reasoning_parts)
         result.tool_calls = _checked_calls([call for _, call in sorted(calls.items())])
         return result, usage
 

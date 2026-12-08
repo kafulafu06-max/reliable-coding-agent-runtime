@@ -17,7 +17,7 @@ class RunRequest(BaseModel):
     repo_dir: str
     allowed_prefixes: list[str] = Field(default_factory=list)
     base_sha: str = Field(min_length=1)
-    mode: Literal["guarded", "baseline"] = "guarded"
+    mode: Literal["guarded", "baseline", "scope_only", "retry_only"] = "guarded"
     stream: bool = True
 
 
@@ -55,7 +55,7 @@ def create_app(default_db_path=None, config: AgentConfig | None = None) -> FastA
             raise HTTPException(500, "Runtime trace unavailable") from None
 
     @app.post("/v1/agent/reconcile")
-    def reconcile():
-        return {"reconciled_run_ids": RuntimeBridge(db_path).reconcile()}
+    def reconcile(force: bool = False):
+        return {"reconciled_run_ids": RuntimeBridge(db_path).reconcile(force=force)}
 
     return app

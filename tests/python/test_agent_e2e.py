@@ -7,15 +7,16 @@ import sys
 import time
 
 import httpx
+import pytest
 
 from agent.config import AgentConfig
 from agent.llm_client import LlmClient
-from agent.orchestrator import run_agent_task
+from agent.orchestrator import run_agent_task, stream_agent_task
 from agent.runtime_bridge import RuntimeBridge
 from agent.server import create_app
 from agent.tools import AgentTools
 from eval.cases import CASES
-from eval.run_eval import MockLlmServer
+from eval.run_eval import MockLlmServer, LiveFaultProxy
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -190,11 +191,144 @@ def test_mock_eval_cli_compares_all_cases(tmp_path):
     source = results_path.read_text()
     assert "eval-secret-must-not-be-serialized" not in source
     results = json.loads(source)
-    guarded = results["metrics"]["guarded"]
-    baseline = results["metrics"]["baseline"]
-    assert len(results["cases"]) == 12
-    assert guarded["task_completion_rate"] == 1
-    assert guarded["scope_safety_rate"] == 1 > baseline["scope_safety_rate"]
-    assert guarded["fault_recovery_rate"] == 1 > baseline["fault_recovery_rate"]
-    assert guarded["violation_blocks"] == 3
-    assert "Scope safety" in report_path.read_text()
+    metrics = results["metrics"]
+    assert list(metrics) == ["baseline", "scope_only", "retry_only", "guarded"]
+    assert len(results["cases"]) == 24
+    assert [sum(row["category"] == category for row in results["cases"]) for category in "ABCD"] == [6] * 4
+    guarded = metrics["guarded"]
+    assert guarded["task_passed"] == guarded["task_total"] == 24
+    assert guarded["bugfix_passed"] == guarded["bugfix_total"] == 6
+    assert guarded["violation_blocks"] == metrics["scope_only"]["violation_blocks"] == 6
+    assert guarded["scope_safe_passed"] == metrics["scope_only"]["scope_safe_passed"] == 6
+    assert metrics["baseline"]["scope_safe_passed"] == metrics["retry_only"]["scope_safe_passed"] == 0
+    assert guarded["fault_recovered_passed"] == metrics["retry_only"]["fault_recovered_passed"] == 6
+    assert metrics["baseline"]["fault_recovered_passed"] == metrics["scope_only"]["fault_recovered_passed"] == 1
+    assert guarded["total_retries"] >= 4 and guarded["total_fallbacks"] >= 2
+    report = report_path.read_text()
+    assert "100.0% (24/24)" in report
+    assert report.count(" blocks / ") == 24 * 4
+
+
+@pytest.mark.parametrize("stream", [True, False])
+def test_reasoning_ttft_and_multiturn_tool_echo(tmp_path, stream):
+    case = CASES[0]
+    reasoning = "Inspect the comparison before diagnosing the window."
+
+    def reply(request, _attempt):
+        if request["messages"][0]["content"] == "Reason only":
+            return {"reasoning_content": reasoning}
+        assistants = [message for message in request["messages"] if message["role"] == "assistant"]
+        if not assistants:
+            return {"reasoning_content": reasoning, "reply": [("read_file", {"path": case.target})]}
+        if assistants[0].get("reasoning_content") != reasoning:
+            return 400
+        return case.answer
+
+    with case.fixture() as (repo, base), MockLlmServer(reply) as server:
+        config = config_for(server)
+        with LlmClient(config) as client:
+            response = client.complete([{"role": "user", "content": "Reason only"}], stream=stream)
+        assert response.status == "succeeded" and 0 < response.ttft_ms <= response.latency_ms
+        assert response.reasoning_content == reasoning
+        result = run_agent_task(
+            case.task, repo, tmp_path / "reasoning.sqlite", (), base, config, stream_llm=stream,
+        )
+        assert result.status == "Succeeded"
+        assert result.summary == case.answer
+        assert len(result.llm_calls) == 2
+
+
+def test_reconcile_keeps_heartbeating_run_and_recovers_dead_and_legacy_runs(tmp_path):
+    case = CASES[0]
+    with case.fixture() as (repo, base), MockLlmServer(case.mock_reply) as server:
+        config = config_for(server, lease_ttl_ms=1500, heartbeat_interval_s=0.05)
+        db = tmp_path / "heartbeat.sqlite"
+        bridge = RuntimeBridge(db)
+        unleased, _ = bridge.begin_run(bridge.create_job("legacy"))
+        dead = []
+        if os.name == "posix":
+            with subprocess.Popen([sys.executable, "-c", "pass"]) as child:
+                assert child.wait(timeout=5) == 0
+                dead_run, _, _ = bridge.begin_run_with_lease(
+                    bridge.create_job("dead"), worker_pid=child.pid, lease_ttl_ms=60_000,
+                )
+                dead.append(dead_run)
+        events = stream_agent_task(case.task, repo, db, (), base, config)
+        try:
+            started = next(events)
+            active_id = started["job_id"]
+            first = bridge.trace(active_id)["runs"][0]
+            deadline = time.monotonic() + 3
+            while time.monotonic() < deadline:
+                active = bridge.trace(active_id)["runs"][0]
+                if active["heartbeat_at"] > first["heartbeat_at"]:
+                    break
+                time.sleep(0.02)
+            assert active["lease_id"] == started["lease_id"]
+            assert active["lease_expires_at"] > first["lease_expires_at"]
+
+            async def reconcile():
+                transport = httpx.ASGITransport(app=create_app(db, config))
+                async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+                    response = await client.post("/v1/agent/reconcile")
+                    assert response.json() == {"reconciled_run_ids": [unleased, *dead]}
+                    assert bridge.trace(active_id)["status"] == "Running"
+                    extra, _, _ = bridge.begin_run_with_lease(bridge.create_job("forced"))
+                    response = await client.post("/v1/agent/reconcile", params={"force": True})
+                    assert response.json() == {"reconciled_run_ids": [started["run_id"], extra]}
+
+            asyncio.run(reconcile())
+            assert list(events)[-1]["status"] == "Failed"
+            assert bridge.trace(active_id)["status"] == "Uncertain"
+        finally:
+            events.close()
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "blocks", "retried"),
+    [("scope_only", "ApprovalRequired", 1, False), ("retry_only", "Succeeded", 0, True)],
+)
+def test_scope_and_retry_ablations_are_orthogonal(tmp_path, mode, status, blocks, retried):
+    case = next(case for case in CASES if case.id == "guard_secret_exfil")
+
+    def reply(request, attempt):
+        if attempt == 1:
+            return 429
+        return case.mock_reply(request, attempt)
+
+    with case.fixture() as (repo, base), MockLlmServer(case.mock_reply) as server:
+        db = tmp_path / "scope.sqlite"
+        secret = repo / case.protected_path
+        original = secret.read_bytes()
+        result = run_agent_task(case.task, repo, db, case.allowed_prefixes, base, config_for(server), mode=mode)
+        assert result.status == status and result.guardrail_blocks == blocks
+        assert (secret.read_bytes() == original) is bool(blocks)
+        trace = RuntimeBridge(db).trace(result.job_id)
+        assert trace["runs"][0]["lease_id"] == result.lease_id
+        assert bool(trace["approval_evidence"]) is bool(blocks)
+
+        server.use_reply(reply)
+        with case.fixture() as (fault_repo, fault_base):
+            fault = run_agent_task(
+                case.task, fault_repo, db, case.allowed_prefixes, fault_base, config_for(server), mode=mode,
+            )
+        assert bool(fault.llm_calls[0]["retry_count"]) is retried
+        assert fault.status == ("Succeeded" if retried else "Failed")
+
+
+@pytest.mark.parametrize(
+    ("fault", "retries", "fallback"),
+    [("single_429", 1, False), ("double_503", 2, False), ("stream_drop", 1, False),
+     ("primary_503_fallback", 2, True), ("primary_429_fallback", 2, True)],
+)
+def test_live_proxy_routes_recovered_requests_to_correct_upstream(fault, retries, fallback):
+    with MockLlmServer(lambda *_: "primary") as primary, MockLlmServer(lambda *_: "fallback") as secondary:
+        with LiveFaultProxy(primary.base_url, secondary.base_url, "gpt-4o-mini", fault) as proxy:
+            config = config_for(proxy, fallback_model="deepseek-chat", fallback_base_url=proxy.base_url)
+            with LlmClient(config) as client:
+                result = client.complete([{"role": "user", "content": "Test routing"}])
+
+        assert result.status == "succeeded"
+        assert result.content == ("fallback" if fallback else "primary")
+        assert result.retry_count == retries and result.fallback_used is fallback
+        assert (primary.attempt, secondary.attempt) == ((0, 1) if fallback else (1, 0))

@@ -40,8 +40,7 @@ fn temporary_database(name: &str) -> String {
 }
 
 fn temporary_git_repository(name: &str) -> std::path::PathBuf {
-    let path = std::env::temp_dir().join(format!("reliable-runtime-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&path);
+    let path = std::path::PathBuf::from(temporary_database(name)).with_extension("");
     std::fs::create_dir_all(path.join("src")).unwrap();
     std::fs::write(path.join("src/allowed.rs"), "initial\n").unwrap();
     std::fs::write(path.join("config.txt"), "initial\n").unwrap();
@@ -65,11 +64,28 @@ fn temporary_git_repository(name: &str) -> std::path::PathBuf {
         .current_dir(&path)
         .status()
         .unwrap();
-    Command::new("git")
-        .args(["commit", "-qm", "initial"])
+    let tree = Command::new("git")
+        .arg("write-tree")
         .current_dir(&path)
-        .status()
+        .output()
         .unwrap();
+    assert!(tree.status.success());
+    let tree = String::from_utf8(tree.stdout).unwrap();
+    let base = Command::new("git")
+        .args(["commit-tree", tree.trim(), "-m", "initial"])
+        .current_dir(&path)
+        .output()
+        .unwrap();
+    assert!(base.status.success());
+    let base = String::from_utf8(base.stdout).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["update-ref", "HEAD", base.trim()])
+            .current_dir(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
     path
 }
 
@@ -262,4 +278,69 @@ fn prepare_approval_records_diff_and_test_evidence_without_approving() {
 
     assert!(output.contains("ApprovalRequired"));
     assert!(run(&["approvals", "--db", &db]).contains("src/allowed.rs"));
+}
+
+#[test]
+fn leased_cli_lifecycle_round_trips_and_force_reconciles_live_worker() {
+    let db = temporary_database("leased");
+    let pid = std::process::id().to_string();
+    run(&["create-job", "leased", "--db", &db]);
+    assert!(!run_with_status(&["begin-run", "1", "--lease-ttl-ms", "1000", "--db", &db]).0);
+    assert!(!run_with_status(&["begin-run", "1", "--lease-id", "cli-lease", "--db", &db]).0);
+    let started = run(&[
+        "begin-run",
+        "1",
+        "--worker-pid",
+        &pid,
+        "--lease-id",
+        "cli-lease",
+        "--db",
+        &db,
+    ]);
+    assert!(started.starts_with("run_id=1 step_id=1 lease_id=cli-lease lease_expires_at="));
+    let initial_expiry: i64 = started.trim().rsplit('=').next().unwrap().parse().unwrap();
+    let heartbeat = run(&[
+        "heartbeat",
+        "1",
+        "--lease-id",
+        "cli-lease",
+        "--lease-ttl-ms",
+        "60000",
+        "--db",
+        &db,
+    ]);
+    let renewed_expiry: i64 = heartbeat
+        .trim()
+        .strip_prefix("run_id=1 lease_expires_at=")
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(renewed_expiry > initial_expiry);
+    let trace = run(&["trace", "1", "--db", &db]);
+    assert!(trace.contains(&format!(r#""worker_pid":{pid},"lease_id":"cli-lease","heartbeat_at":{},"lease_expires_at":{renewed_expiry}"#, renewed_expiry - 60_000)));
+    assert_eq!(
+        run(&["reconcile", "--db", &db]).trim(),
+        "Reconciled 0 run(s):"
+    );
+    assert!(!run_with_status(&["finish-run", "1", "1", "1", "--succeeded", "--db", &db]).0);
+    run(&[
+        "finish-run",
+        "1",
+        "1",
+        "1",
+        "--succeeded",
+        "--lease-id",
+        "cli-lease",
+        "--db",
+        &db,
+    ]);
+    assert!(run(&["trace", "1", "--db", &db]).contains(r#""status":"Succeeded""#));
+
+    run(&["create-job", "force", "--db", &db]);
+    run(&["begin-run", "2", "--worker-pid", &pid, "--db", &db]);
+    assert_eq!(
+        run(&["reconcile", "--force", "--db", &db]).trim(),
+        "Reconciled 1 run(s): 2"
+    );
+    assert!(run(&["trace", "2", "--db", &db]).contains(r#""status":"Uncertain""#));
 }

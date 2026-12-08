@@ -22,6 +22,9 @@ class AgentConfig:
     max_retries: int = field(default_factory=lambda: int(os.getenv("LLM_MAX_RETRIES", "2")))
     retry_base_delay_s: float = field(default_factory=lambda: float(os.getenv("LLM_RETRY_BASE_DELAY_S", "0.5")))
 
+    lease_ttl_ms: int = field(default_factory=lambda: int(os.getenv("LLM_LEASE_TTL_MS", "15000")))
+    heartbeat_interval_s: float = field(default_factory=lambda: float(os.getenv("LLM_HEARTBEAT_INTERVAL_S", "3.0")))
+
     def __post_init__(self):
         if self.fallback_base_url is None:
             object.__setattr__(self, "fallback_base_url", self.base_url)
@@ -31,6 +34,8 @@ class AgentConfig:
             raise ValueError("step, token, and retry limits must be nonnegative")
         if min(self.request_timeout_s, self.command_timeout_s) <= 0:
             raise ValueError("timeouts must be positive")
+        if self.lease_ttl_ms <= 0 or not self.heartbeat_interval_s > 0:
+            raise ValueError("lease TTL and heartbeat interval must be positive")
 
     def redact(self, value: str) -> str:
         keys = {self.api_key, self.fallback_api_key, *(os.getenv(name) for name in KEY_ENV_VARS)}
@@ -45,6 +50,7 @@ MODEL_RATES = {
     "deepseek-chat": (0.28, 0.42),
     "deepseek-reasoner": (0.28, 0.42),
     "deepseek-flash": (0.30, 1.20),
+    "deepseek-v4-pro": (0.50, 2.00),
     "gemini-2.5-flash": (0.30, 2.50),
     "gpt-4o-mini": (0.15, 0.60),
 }

@@ -1,6 +1,7 @@
 use reliable_coding_agent_runtime::{
-    AllowedCommand, ApprovalEvidence, CommandRecord, LlmCallRecord, TaskStore, changed_paths_since,
-    run_allowed_command, run_git_status, usage, validate_changed_paths,
+    AllowedCommand, ApprovalEvidence, CommandRecord, DEFAULT_LEASE_TTL_MS, LlmCallRecord,
+    TaskStore, changed_paths_since, run_allowed_command, run_git_status, usage,
+    validate_changed_paths,
 };
 use std::env;
 use std::path::Path;
@@ -27,6 +28,18 @@ fn required_option(arguments: &mut Vec<String>, option: &str) -> Result<String, 
     }
     arguments.remove(position);
     Ok(arguments.remove(position))
+}
+
+fn optional_option(arguments: &mut Vec<String>, option: &str) -> Result<Option<String>, String> {
+    if arguments.iter().any(|argument| argument == option) {
+        required_option(arguments, option).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn lease_ttl(ttl: Option<&str>) -> Result<i64, String> {
+    ttl.map_or(Ok(DEFAULT_LEASE_TTL_MS), |value| parse(value, "lease TTL"))
 }
 
 fn parse<T: std::str::FromStr>(value: &str, name: &str) -> Result<T, String> {
@@ -211,18 +224,53 @@ fn execute() -> Result<String, String> {
             let id = store.create_job(&arguments.join(" "))?;
             Ok(format!("Created job #{id}"))
         }
-        "begin-run" | "trace" => {
+        "trace" => {
             let [job_id] = arguments.as_slice() else {
-                return Err(format!("{command} requires a job id"));
+                return Err("trace requires a job id".to_owned());
+            };
+            store.job_trace_json(parse(job_id, "job id")?)
+        }
+        "begin-run" => {
+            let pid = optional_option(&mut arguments, "--worker-pid")?;
+            let ttl = optional_option(&mut arguments, "--lease-ttl-ms")?;
+            let lease_id = optional_option(&mut arguments, "--lease-id")?;
+            let [job_id] = arguments.as_slice() else {
+                return Err(
+                    "begin-run requires a job id and accepts optional lease flags".to_owned(),
+                );
             };
             let job_id = parse(job_id, "job id")?;
-            if command == "trace" {
-                return store.job_trace_json(job_id);
+            if let Some(pid) = pid {
+                let lease = store.begin_run_with_lease(
+                    job_id,
+                    parse(&pid, "worker PID")?,
+                    lease_ttl(ttl.as_deref())?,
+                    lease_id.as_deref(),
+                )?;
+                Ok(format!(
+                    "run_id={} step_id={} lease_id={} lease_expires_at={}",
+                    lease.run_id, lease.step_id, lease.lease_id, lease.lease_expires_at
+                ))
+            } else {
+                if ttl.is_some() || lease_id.is_some() {
+                    return Err("lease flags require --worker-pid".to_owned());
+                }
+                let (run_id, step_id) = store.begin_run(job_id)?;
+                Ok(format!("run_id={run_id} step_id={step_id}"))
             }
-            let (run_id, step_id) = store.begin_run(job_id)?;
-            Ok(format!("run_id={run_id} step_id={step_id}"))
+        }
+        "heartbeat" => {
+            let lease_id = required_option(&mut arguments, "--lease-id")?;
+            let ttl = optional_option(&mut arguments, "--lease-ttl-ms")?;
+            let [run_id] = arguments.as_slice() else {
+                return Err("heartbeat requires a run id".to_owned());
+            };
+            let run_id = parse(run_id, "run id")?;
+            let expires_at = store.renew_lease(run_id, &lease_id, lease_ttl(ttl.as_deref())?)?;
+            Ok(format!("run_id={run_id} lease_expires_at={expires_at}"))
         }
         "finish-run" => {
+            let lease_id = optional_option(&mut arguments, "--lease-id")?;
             let [job_id, run_id, step_id, outcome] = arguments.as_slice() else {
                 return Err("finish-run requires job, run, and step ids and an outcome".to_owned());
             };
@@ -231,10 +279,11 @@ fn execute() -> Result<String, String> {
                 "--failed" => false,
                 _ => return Err("finish-run requires --succeeded or --failed".to_owned()),
             };
-            store.finish_run(
+            store.finish_run_with_lease(
                 parse(job_id, "job id")?,
                 parse(run_id, "run id")?,
                 parse(step_id, "step id")?,
+                lease_id.as_deref(),
                 succeeded,
             )?;
             Ok(format!(
@@ -243,8 +292,12 @@ fn execute() -> Result<String, String> {
             ))
         }
         "reconcile" => {
-            no_extra_arguments(&arguments, "reconcile")?;
-            let runs = store.reconcile_interrupted_runs()?;
+            let force = match arguments.as_slice() {
+                [] => false,
+                [flag] if flag == "--force" => true,
+                _ => return Err("reconcile accepts only --force".to_owned()),
+            };
+            let runs = store.reconcile_stale_runs(None, force)?;
             Ok(format!(
                 "Reconciled {} run(s): {}",
                 runs.len(),

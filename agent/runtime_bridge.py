@@ -50,11 +50,28 @@ class RuntimeBridge:
         ids = dict(item.split("=", 1) for item in self._run("begin-run", job_id).split())
         return int(ids["run_id"]), int(ids["step_id"])
 
-    def finish_run(self, job_id: int, run_id: int, step_id: int, succeeded: bool) -> None:
-        self._run("finish-run", job_id, run_id, step_id, "--succeeded" if succeeded else "--failed")
+    def begin_run_with_lease(
+        self, job_id: int, worker_pid: int | None = None, lease_ttl_ms: int = 15000,
+    ) -> tuple[int, int, str]:
+        output = self._run(
+            "begin-run", job_id, "--worker-pid", worker_pid or os.getpid(), "--lease-ttl-ms", lease_ttl_ms,
+        )
+        ids = dict(item.split("=", 1) for item in output.split())
+        return int(ids["run_id"]), int(ids["step_id"]), ids["lease_id"]
 
-    def reconcile(self) -> list[int]:
-        ids = self._run("reconcile").split(":", 1)[1].strip()
+    def heartbeat(self, run_id: int, lease_id: str, lease_ttl_ms: int = 15000) -> int:
+        output = self._run("heartbeat", run_id, "--lease-id", lease_id, "--lease-ttl-ms", lease_ttl_ms)
+        return int(output.rsplit("=", 1)[1])
+
+    def finish_run(
+        self, job_id: int, run_id: int, step_id: int, succeeded: bool, lease_id: str | None = None,
+    ) -> None:
+        args = ("--lease-id", lease_id) if lease_id is not None else ()
+        self._run("finish-run", job_id, run_id, step_id, "--succeeded" if succeeded else "--failed", *args)
+
+    def reconcile(self, force: bool = False) -> list[int]:
+        args = ("--force",) if force else ()
+        ids = self._run("reconcile", *args).split(":", 1)[1].strip()
         return [int(item) for item in ids.split(",")] if ids else []
 
     def record_llm_call(self, run_id: int, step_id: int, call: LlmResponse) -> int:
@@ -91,7 +108,8 @@ class RuntimeBridge:
         return json.loads(self._run("trace", job_id))
 
     def record_execution_in_sqlite(self, run_id: int, step_id: int, command: str, repo, result: dict) -> None:
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with closing(sqlite3.connect(self.db_path, timeout=5.0)) as db, db:
+            db.execute("PRAGMA busy_timeout = 5000;")
             db.execute(
                 """INSERT INTO execution_records
                     (run_id, step_id, command, working_directory, exit_code,
@@ -102,7 +120,8 @@ class RuntimeBridge:
             )
 
     def record_approval(self, run_id: int, diff_summary: str, test_summary: str) -> None:
-        with closing(sqlite3.connect(self.db_path)) as db, db:
+        with closing(sqlite3.connect(self.db_path, timeout=5.0)) as db, db:
+            db.execute("PRAGMA busy_timeout = 5000;")
             db.execute(
                 """INSERT INTO approval_evidence (run_id, diff_summary, test_summary, status)
                    VALUES (?, ?, ?, 'ApprovalRequired')""",
