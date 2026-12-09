@@ -1,0 +1,299 @@
+[
+  {
+    "instance_id": "more-itertools__more-itertools-empty-interleave",
+    "repo": "more-itertools/more-itertools",
+    "repo_url": "https://github.com/more-itertools/more-itertools.git",
+    "commit_url": "https://github.com/more-itertools/more-itertools/commit/f51a53bfd2fe9504063a33ef5f4a73e30d82d0e2",
+    "base_commit": "5d946b3590bfe92f1465c1b9b9830dd434745c84",
+    "fixed_commit": "f51a53bfd2fe9504063a33ef5f4a73e30d82d0e2",
+    "problem_statement": "interleave_evenly should yield no items when passed an empty list of iterables. The same should hold if the caller explicitly supplies an empty list of lengths. Preserve interleaving for inputs with provided or inferred lengths.",
+    "allowed_prefixes": [
+      "more_itertools/"
+    ],
+    "pythonpath_subdirs": [
+      "."
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/tests/test_more.py b/tests/test_more.py\nindex df45621..1d2894b 100644\n--- a/tests/test_more.py\n+++ b/tests/test_more.py\n@@ -1173,6 +1173,10 @@ class InterleaveEvenlyTests(TestCase):\n         actual = list(mi.interleave_evenly([a, b]))\n         self.assertEqual(actual, expected)\n \n+    def test_no_iterables(self):\n+        self.assertEqual(list(mi.interleave_evenly([])), [])\n+        self.assertEqual(list(mi.interleave_evenly([], lengths=[])), [])\n+\n     def test_three_iters(self):\n         a = [\"a1\", \"a2\", \"a3\", \"a4\", \"a5\"]\n         b = [\"b1\", \"b2\", \"b3\"]\n",
+    "fail_to_pass": [
+      "tests/test_more.py::InterleaveEvenlyTests::test_no_iterables"
+    ],
+    "pass_to_pass": [
+      "tests/test_more.py::InterleaveEvenlyTests::test_equal_lengths",
+      "tests/test_more.py::InterleaveEvenlyTests::test_manual_lengths"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "more-itertools__more-itertools-falsey-uniqueness-key",
+    "repo": "more-itertools/more-itertools",
+    "repo_url": "https://github.com/more-itertools/more-itertools.git",
+    "commit_url": "https://github.com/more-itertools/more-itertools/commit/71e070b35d8c136484e91189719c2a4eccd36fc3",
+    "base_commit": "81c21a8db1c922260cd673841257fb9b112c1318",
+    "fixed_commit": "71e070b35d8c136484e91189719c2a4eccd36fc3",
+    "problem_statement": "all_unique accepts a callable key for transforming inputs before comparing them. If the callable itself evaluates to false, it should still be used. For example, a falsey case-folding key should treat B and b as duplicates. Ordinary keys and the default comparison should continue to work.",
+    "allowed_prefixes": [
+      "more_itertools/"
+    ],
+    "pythonpath_subdirs": [
+      "."
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/tests/test_more.py b/tests/test_more.py\nindex 9ecdd06..84d0822 100644\n--- a/tests/test_more.py\n+++ b/tests/test_more.py\n@@ -5153,6 +5153,19 @@ class AllUniqueTests(TestCase):\n         self.assertEqual(mi.all_unique(iterable, lambda x: x), True)\n         self.assertEqual(mi.all_unique(iterable, str.lower), False)\n \n+    def test_falsey_key_is_honoured(self):\n+        # A falsey callable is still a valid key and must not be ignored\n+        class CaseFold:\n+            def __bool__(self):\n+                return False\n+\n+            def __call__(self, x):\n+                return x.lower()\n+\n+        key = CaseFold()\n+        self.assertFalse(key)  # Sanity: the key itself is falsey\n+        self.assertEqual(mi.all_unique(['A', 'B', 'C', 'b'], key), False)\n+\n     def test_infinite(self):\n         self.assertEqual(mi.all_unique(mi.prepend(3, count())), False)\n \n",
+    "fail_to_pass": [
+      "tests/test_more.py::AllUniqueTests::test_falsey_key_is_honoured"
+    ],
+    "pass_to_pass": [
+      "tests/test_more.py::AllUniqueTests::test_key",
+      "tests/test_more.py::AllUniqueTests::test_basic"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "more-itertools__more-itertools-large-numeric-range",
+    "repo": "more-itertools/more-itertools",
+    "repo_url": "https://github.com/more-itertools/more-itertools.git",
+    "commit_url": "https://github.com/more-itertools/more-itertools/commit/c629214760c78c0a2235e896d335cccfb3a64466",
+    "base_commit": "08dca284ba5446a026afdc34067b658f9da989eb",
+    "fixed_commit": "c629214760c78c0a2235e896d335cccfb3a64466",
+    "problem_statement": "numeric_range should compare and hash integral ranges whose logical length exceeds sys.maxsize. Equality should follow the builtin range behavior for equivalent and unequal sequences, and equal ranges should have equal hashes. Calling len on a range this large may still raise OverflowError.",
+    "allowed_prefixes": [
+      "more_itertools/"
+    ],
+    "pythonpath_subdirs": [
+      "."
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/tests/test_more.py b/tests/test_more.py\nindex 45ceaeb..a0c4f1f 100644\n--- a/tests/test_more.py\n+++ b/tests/test_more.py\n@@ -3014,6 +3014,34 @@ class NumericRangeTests(TestCase):\n             self.assertNotEqual(range1, range2)\n             self.assertNotEqual(hash(range1), hash(range2))\n \n+    def test_eq_above_maxsize(self):\n+        stop = 10**30\n+        cases = [\n+            ((0, stop, 1), (0, stop, 1), True),\n+            ((0, stop, 2), (0, stop - 1, 2), True),\n+            ((stop, 0, -2), (stop, 1, -2), True),\n+            ((0, stop, 1), (0, stop + 1, 1), False),\n+            ((0, stop, 1), (1, stop + 1, 1), False),\n+            ((0, stop, 1), (0, stop * 2, 2), False),\n+        ]\n+        for args1, args2, expected in cases:\n+            with self.subTest(args1=args1, args2=args2):\n+                range1 = mi.numeric_range(*args1)\n+                range2 = mi.numeric_range(*args2)\n+                self.assertEqual(range(*args1) == range(*args2), expected)\n+                self.assertEqual(range1 == range2, expected)\n+\n+    def test_hash_above_maxsize(self):\n+        stop = 10**30\n+        for args in [(0, stop, 1), (0, stop, 2), (stop, 0, -2)]:\n+            with self.subTest(args=args):\n+                r = mi.numeric_range(*args)\n+                self.assertEqual(hash(r), hash(range(*args)))\n+                self.assertEqual(\n+                    {r: 'value'}[mi.numeric_range(*args)], 'value'\n+                )\n+                self.assertRaises(OverflowError, len, r)\n+\n     def test_get_item_by_index(self):\n         for args, index, expected in [\n             ((1, 6), 2, 3),\n",
+    "fail_to_pass": [
+      "tests/test_more.py::NumericRangeTests::test_eq_above_maxsize",
+      "tests/test_more.py::NumericRangeTests::test_hash_above_maxsize"
+    ],
+    "pass_to_pass": [
+      "tests/test_more.py::NumericRangeTests::test_eq"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "pallets__click-envvar-display",
+    "repo": "pallets/click",
+    "repo_url": "https://github.com/pallets/click.git",
+    "commit_url": "https://github.com/pallets/click/commit/c53d3732b98c764932e146c007146ad402acb229",
+    "base_commit": "bb695aaecdef95832d167fc1d508921745aa824e",
+    "fixed_commit": "c53d3732b98c764932e146c007146ad402acb229",
+    "problem_statement": "With show_envvar enabled, Click should treat an empty sequence or empty string like an unset envvar. Help should use the command's automatic envvar prefix if one is configured. A missing required option with multiple explicit envvars should name each one in the error.",
+    "allowed_prefixes": [
+      "src/click/"
+    ],
+    "pythonpath_subdirs": [
+      "src"
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/tests/test_options.py b/tests/test_options.py\nindex 0656a0b..b35277f 100644\n--- a/tests/test_options.py\n+++ b/tests/test_options.py\n@@ -875,6 +875,23 @@ def test_show_envvar_auto_prefix_dash_in_command(runner):\n     assert \"TEST_FOO_BAR_BAZ\" in result.output\n \n \n+@pytest.mark.parametrize(\"envvar\", [None, [], \"\"])\n+@pytest.mark.parametrize(\n+    (\"auto_envvar_prefix\", \"expected\"),\n+    [\n+        (None, \"  --units TEXT\\n\"),\n+        (\"WEATHER\", \"  --units TEXT  [env var: WEATHER_UNITS]\\n\"),\n+    ],\n+)\n+def test_show_envvar_empty(runner, envvar, auto_envvar_prefix, expected):\n+    \"\"\"An empty ``envvar`` shows the same help as no ``envvar``.\"\"\"\n+    option = click.Option([\"--units\"], envvar=envvar, show_envvar=True)\n+    cli = click.Command(\"cli\", params=[option])\n+    result = runner.invoke(cli, [\"--help\"], auto_envvar_prefix=auto_envvar_prefix)\n+    assert not result.exception\n+    assert expected in result.output\n+\n+\n def test_custom_validation(runner):\n     def validate_pos_int(ctx, param, value):\n         if value < 0:\n@@ -1018,6 +1035,25 @@ def test_missing_envvar(runner):\n     assert \"Error: Missing option '--foo'.\" in result.output\n \n \n+@pytest.mark.parametrize(\n+    (\"envvar\", \"expected\"),\n+    [\n+        (\"UNITS\", \"'--units' (env var: 'UNITS')\"),\n+        ([\"UNITS\"], \"'--units' (env var: 'UNITS')\"),\n+        ([\"WEATHER_UNITS\", \"UNITS\"], \"'--units' (env var: 'WEATHER_UNITS', 'UNITS')\"),\n+        ((\"WEATHER_UNITS\", \"UNITS\"), \"'--units' (env var: 'WEATHER_UNITS', 'UNITS')\"),\n+        ([], \"'--units'\"),\n+        (\"\", \"'--units'\"),\n+    ],\n+)\n+def test_missing_envvar_sequence(runner, envvar, expected):\n+    \"\"\"The error hint names each variable of a sequence ``envvar``.\"\"\"\n+    option = click.Option([\"--units\"], envvar=envvar, show_envvar=True, required=True)\n+    result = runner.invoke(click.Command(\"cli\", params=[option]))\n+    assert result.exit_code == 2\n+    assert f\"Error: Missing option {expected}.\" in result.output\n+\n+\n def test_case_insensitive_choice(runner):\n     @click.command()\n     @click.option(\"--foo\", type=click.Choice([\"Orange\", \"Apple\"], case_sensitive=False))\n",
+    "fail_to_pass": [
+      "tests/test_options.py::test_show_envvar_empty",
+      "tests/test_options.py::test_missing_envvar_sequence"
+    ],
+    "pass_to_pass": [
+      "tests/test_options.py::test_show_envvar_auto_prefix_dash_in_command",
+      "tests/test_options.py::test_missing_envvar"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "pallets__click-sentinel-copy-identity",
+    "repo": "pallets/click",
+    "repo_url": "https://github.com/pallets/click.git",
+    "commit_url": "https://github.com/pallets/click/commit/f58ca3e81424a35626c8a475eb59ab95589008ce",
+    "base_commit": "420c8fb44eeadb537cae69d2fee3796e808558dd",
+    "fixed_commit": "f58ca3e81424a35626c8a475eb59ab95589008ce",
+    "problem_statement": "Click uses enum sentinels to represent runtime values such as an unset option default. Copying, deep-copying, or round-tripping a sentinel through pickle should preserve its identity. Those operations should work for an option with the implicit unset default as well.",
+    "allowed_prefixes": [
+      "src/click/"
+    ],
+    "pythonpath_subdirs": [
+      "src"
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/tests/test_utils/test_sentinel.py b/tests/test_utils/test_sentinel.py\nindex 1dd5b15..4ced0d5 100644\n--- a/tests/test_utils/test_sentinel.py\n+++ b/tests/test_utils/test_sentinel.py\n@@ -1,6 +1,12 @@\n+import copy\n+import pickle\n from decimal import Decimal\n from fractions import Fraction\n \n+import pytest\n+\n+import click\n+from click._utils import Sentinel\n from click._utils import UNSET\n \n \n@@ -50,3 +56,42 @@ def test_unset_sentinel():\n         assert value is not real_value\n \n     assert value not in real_values\n+\n+\n+@pytest.mark.parametrize(\"sentinel\", tuple(Sentinel))\n+@pytest.mark.parametrize(\n+    \"duplicate\",\n+    (\n+        copy.copy,\n+        copy.deepcopy,\n+        lambda value: pickle.loads(pickle.dumps(value)),\n+    ),\n+    ids=(\"copy\", \"deepcopy\", \"pickle\"),\n+)\n+def test_sentinel_duplication_preserves_identity(sentinel, duplicate):\n+    \"\"\"Sentinels are singletons: copying or pickling one returns the member.\n+\n+    The default ``Enum`` reduction is ``(cls, (member.value,))``, which cannot\n+    round-trip a bare ``object()`` value: the copy or the unpickled value is a\n+    new object and ``Sentinel()`` rejects it.\n+    \"\"\"\n+    assert duplicate(sentinel) is sentinel\n+\n+\n+@pytest.mark.parametrize(\n+    \"duplicate\",\n+    (\n+        copy.copy,\n+        copy.deepcopy,\n+        lambda value: pickle.loads(pickle.dumps(value)),\n+    ),\n+    ids=(\"copy\", \"deepcopy\", \"pickle\"),\n+)\n+def test_parameter_duplication(duplicate):\n+    \"\"\"Every ``Parameter`` holds ``UNSET`` in ``default`` unless one is given.\"\"\"\n+    option = click.Option([\"--name\"])\n+    assert option.default is UNSET\n+\n+    duplicated = duplicate(option)\n+    assert duplicated.default is UNSET\n+    assert duplicated.name == \"name\"\n",
+    "fail_to_pass": [
+      "tests/test_utils/test_sentinel.py::test_sentinel_duplication_preserves_identity",
+      "tests/test_utils/test_sentinel.py::test_parameter_duplication"
+    ],
+    "pass_to_pass": [
+      "tests/test_utils/test_sentinel.py::test_unset_sentinel"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "pallets__click-style-color-validation",
+    "repo": "pallets/click",
+    "repo_url": "https://github.com/pallets/click.git",
+    "commit_url": "https://github.com/pallets/click/commit/07c909f23f0f83b5ca137c167b9a134d66201f67",
+    "base_commit": "7925a3410d7098c28cfca3b2baa6c852666bbd14",
+    "fixed_commit": "07c909f23f0f83b5ca137c167b9a134d66201f67",
+    "problem_statement": "click.style should treat integer zero as a valid color index for both foreground and background. Reject malformed color names, invalid color indices, and RGB values that do not contain exactly three integers between 0 and 255. Preserve support for valid named, indexed, and RGB colors.",
+    "allowed_prefixes": [
+      "src/click/"
+    ],
+    "pythonpath_subdirs": [
+      "src"
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/tests/test_utils/test_style.py b/tests/test_utils/test_style.py\nindex 85e27f5..9830493 100644\n--- a/tests/test_utils/test_style.py\n+++ b/tests/test_utils/test_style.py\n@@ -6,6 +6,7 @@ import click\n @pytest.mark.parametrize(\n     (\"styles\", \"ref\"),\n     [\n+        ({}, \"x y\\x1b[0m\"),\n         ({\"fg\": \"black\"}, \"\\x1b[30mx y\\x1b[0m\"),\n         ({\"fg\": \"red\"}, \"\\x1b[31mx y\\x1b[0m\"),\n         ({\"fg\": \"green\"}, \"\\x1b[32mx y\\x1b[0m\"),\n@@ -14,6 +15,15 @@ import click\n         ({\"fg\": \"magenta\"}, \"\\x1b[35mx y\\x1b[0m\"),\n         ({\"fg\": \"cyan\"}, \"\\x1b[36mx y\\x1b[0m\"),\n         ({\"fg\": \"white\"}, \"\\x1b[37mx y\\x1b[0m\"),\n+        ({\"fg\": \"bright_black\"}, \"\\x1b[90mx y\\x1b[0m\"),\n+        ({\"fg\": \"bright_red\"}, \"\\x1b[91mx y\\x1b[0m\"),\n+        ({\"fg\": \"bright_green\"}, \"\\x1b[92mx y\\x1b[0m\"),\n+        ({\"fg\": \"bright_yellow\"}, \"\\x1b[93mx y\\x1b[0m\"),\n+        ({\"fg\": \"bright_blue\"}, \"\\x1b[94mx y\\x1b[0m\"),\n+        ({\"fg\": \"bright_magenta\"}, \"\\x1b[95mx y\\x1b[0m\"),\n+        ({\"fg\": \"bright_cyan\"}, \"\\x1b[96mx y\\x1b[0m\"),\n+        ({\"fg\": \"bright_white\"}, \"\\x1b[97mx y\\x1b[0m\"),\n+        ({\"fg\": \"reset\"}, \"\\x1b[39mx y\\x1b[0m\"),\n         ({\"bg\": \"black\"}, \"\\x1b[40mx y\\x1b[0m\"),\n         ({\"bg\": \"red\"}, \"\\x1b[41mx y\\x1b[0m\"),\n         ({\"bg\": \"green\"}, \"\\x1b[42mx y\\x1b[0m\"),\n@@ -22,8 +32,28 @@ import click\n         ({\"bg\": \"magenta\"}, \"\\x1b[45mx y\\x1b[0m\"),\n         ({\"bg\": \"cyan\"}, \"\\x1b[46mx y\\x1b[0m\"),\n         ({\"bg\": \"white\"}, \"\\x1b[47mx y\\x1b[0m\"),\n+        ({\"bg\": \"bright_black\"}, \"\\x1b[100mx y\\x1b[0m\"),\n+        ({\"bg\": \"bright_red\"}, \"\\x1b[101mx y\\x1b[0m\"),\n+        ({\"bg\": \"bright_green\"}, \"\\x1b[102mx y\\x1b[0m\"),\n+        ({\"bg\": \"bright_yellow\"}, \"\\x1b[103mx y\\x1b[0m\"),\n+        ({\"bg\": \"bright_blue\"}, \"\\x1b[104mx y\\x1b[0m\"),\n+        ({\"bg\": \"bright_magenta\"}, \"\\x1b[105mx y\\x1b[0m\"),\n+        ({\"bg\": \"bright_cyan\"}, \"\\x1b[106mx y\\x1b[0m\"),\n+        ({\"bg\": \"bright_white\"}, \"\\x1b[107mx y\\x1b[0m\"),\n+        ({\"bg\": \"reset\"}, \"\\x1b[49mx y\\x1b[0m\"),\n+        ({\"fg\": 91}, \"\\x1b[38;5;91mx y\\x1b[0m\"),\n         ({\"bg\": 91}, \"\\x1b[48;5;91mx y\\x1b[0m\"),\n+        ({\"fg\": 255}, \"\\x1b[38;5;255mx y\\x1b[0m\"),\n+        ({\"bg\": 255}, \"\\x1b[48;5;255mx y\\x1b[0m\"),\n+        ({\"fg\": (135, 0, 175)}, \"\\x1b[38;2;135;0;175mx y\\x1b[0m\"),\n         ({\"bg\": (135, 0, 175)}, \"\\x1b[48;2;135;0;175mx y\\x1b[0m\"),\n+        ({\"bg\": [135, 0, 175]}, \"\\x1b[48;2;135;0;175mx y\\x1b[0m\"),\n+        ({\"fg\": (0, 0, 0)}, \"\\x1b[38;2;0;0;0mx y\\x1b[0m\"),\n+        ({\"fg\": (255, 255, 255)}, \"\\x1b[38;2;255;255;255mx y\\x1b[0m\"),\n+        # 256-color index 0 (black) is valid and must not be dropped by a\n+        # truthiness check on fg/bg.\n+        ({\"fg\": 0}, \"\\x1b[38;5;0mx y\\x1b[0m\"),\n+        ({\"bg\": 0}, \"\\x1b[48;5;0mx y\\x1b[0m\"),\n         ({\"bold\": True}, \"\\x1b[1mx y\\x1b[0m\"),\n         ({\"dim\": True}, \"\\x1b[2mx y\\x1b[0m\"),\n         ({\"underline\": True}, \"\\x1b[4mx y\\x1b[0m\"),\n@@ -48,6 +78,35 @@ def test_styling(styles, ref):\n     assert click.unstyle(ref) == \"x y\"\n \n \n+@pytest.mark.parametrize(\"param\", [\"fg\", \"bg\"])\n+@pytest.mark.parametrize(\n+    \"value\",\n+    [\n+        \"\",\n+        \"banana\",\n+        \"BLACK\",\n+        b\"red\",\n+        True,\n+        False,\n+        -1,\n+        256,\n+        0.0,\n+        (),\n+        [],\n+        (0, 0),\n+        (0, 0, 0, 0),\n+        (\"0\", \"0\", \"0\"),\n+        (True, False, True),\n+        (-1, 0, 0),\n+        (0, 256, 0),\n+        (0.0, 0.0, 0.0),\n+    ],\n+)\n+def test_styling_invalid_color(param, value):\n+    with pytest.raises(ValueError, match=\"Unknown color\"):\n+        click.style(\"x y\", **{param: value})\n+\n+\n @pytest.mark.parametrize((\"text\", \"expect\"), [(\"\\x1b[?25lx y\\x1b[?25h\", \"x y\")])\n def test_unstyle_other_ansi(text, expect):\n     assert click.unstyle(text) == expect\n",
+    "fail_to_pass": [
+      "tests/test_utils/test_style.py::test_styling",
+      "tests/test_utils/test_style.py::test_styling_invalid_color"
+    ],
+    "pass_to_pass": [
+      "tests/test_utils/test_style.py::test_unstyle_other_ansi"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "pypa__packaging-dependency-group-self-include",
+    "repo": "pypa/packaging",
+    "repo_url": "https://github.com/pypa/packaging.git",
+    "commit_url": "https://github.com/pypa/packaging/commit/8efde605cc2666f4ab75e028b578b395ba288401",
+    "base_commit": "8e21512a575ff7cab33e15f77d5f67f278271f07",
+    "fixed_commit": "8efde605cc2666f4ab75e028b578b395ba288401",
+    "problem_statement": "When a dependency group includes itself using an equivalent spelling with different case or separators, the resolver should report the same direct self-inclusion error as for an exact spelling. Normalized names must still resolve other groups and detect indirect cycles.",
+    "allowed_prefixes": [
+      "src/packaging/"
+    ],
+    "pythonpath_subdirs": [
+      "src"
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/tests/test_dependency_groups.py b/tests/test_dependency_groups.py\nindex 9479f4e..2fcad2f 100644\n--- a/tests/test_dependency_groups.py\n+++ b/tests/test_dependency_groups.py\n@@ -321,6 +321,40 @@ def test_cyclic_include_self() -> None:\n     )\n \n \n+@pytest.mark.parametrize(\n+    (\"group_name\", \"include_name\", \"normalized\"),\n+    [\n+        (\"group1\", \"group1\", \"group1\"),\n+        (\"group1\", \"Group1\", \"group1\"),\n+        (\"group1\", \"GROUP1\", \"group1\"),\n+        (\"a.b\", \"A_B\", \"a-b\"),\n+        (\"a_b\", \"A.B\", \"a-b\"),\n+    ],\n+)\n+def test_cyclic_include_self_with_unnormalized_spelling(\n+    group_name: str, include_name: str, normalized: str\n+) -> None:\n+    # A self-include is a self-include regardless of how it is spelled: the\n+    # include name is normalized before the cycle check, so the diagnostic\n+    # must report self-inclusion rather than a cycle between two groups.\n+    groups: GroupsTable = {group_name: [{\"include-group\": include_name}]}\n+\n+    with pytest.raises(\n+        ExceptionGroup,\n+        match=r\"\\[dependency-groups\\] data for .* was malformed\",\n+    ) as excinfo:\n+        resolve_dependency_groups(groups, group_name)\n+\n+    assert _group_contains(\n+        excinfo,\n+        CyclicDependencyGroup,\n+        match=(\n+            \"Cyclic dependency group include while resolving \"\n+            f\"{normalized}: {normalized} includes itself\"\n+        ),\n+    )\n+\n+\n def test_cyclic_include_pickle_roundtrip() -> None:\n     exc = CyclicDependencyGroup(\"group1\", \"group2\", \"group1\")\n     copy = pickle.loads(pickle.dumps(exc))\n",
+    "fail_to_pass": [
+      "tests/test_dependency_groups.py::test_cyclic_include_self_with_unnormalized_spelling"
+    ],
+    "pass_to_pass": [
+      "tests/test_dependency_groups.py::test_cyclic_include_self"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "pypa__packaging-licenseref-case-variants",
+    "repo": "pypa/packaging",
+    "repo_url": "https://github.com/pypa/packaging.git",
+    "commit_url": "https://github.com/pypa/packaging/commit/2c87a33f665828b7aa0f650b1b50243b3ab95695",
+    "base_commit": "0625596e502163179b9a82796aee82c178efc16d",
+    "fixed_commit": "2c87a33f665828b7aa0f650b1b50243b3ab95695",
+    "problem_statement": "When the same custom SPDX LicenseRef occurs with different casing, canonicalize_license_expression should use the spelling from the first occurrence consistently. Keep canonical SPDX spelling for standard license IDs, and preserve the spelling of a custom ID that appears once.",
+    "allowed_prefixes": [
+      "src/packaging/"
+    ],
+    "pythonpath_subdirs": [
+      "src"
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/tests/test_licenses.py b/tests/test_licenses.py\nindex 4941f99..d617614 100644\n--- a/tests/test_licenses.py\n+++ b/tests/test_licenses.py\n@@ -34,3 +34,21 @@ def test_licenseref_plus_suffix_is_invalid() -> None:\n def test_invalid_spdx_with_or_licenseref_forms(license_expression: str) -> None:\n     with pytest.raises(InvalidLicenseExpression):\n         canonicalize_license_expression(license_expression)\n+\n+\n+@pytest.mark.parametrize(\n+    (\"license_expression\", \"expected\"),\n+    [\n+        (\"LicenseRef-mit OR licenseref-MIT\", \"LicenseRef-mit OR LicenseRef-mit\"),\n+        (\"licenseref-MIT AND LicenseRef-mit\", \"LicenseRef-MIT AND LicenseRef-MIT\"),\n+        (\n+            \"(LICENSEREF-Foo OR licenseref-foo) AND MIT AND LicenseRef-FOO\",\n+            \"(LicenseRef-Foo OR LicenseRef-Foo) AND MIT AND LicenseRef-Foo\",\n+        ),\n+        (\"licenseref-public-domain\", \"LicenseRef-public-domain\"),\n+    ],\n+)\n+def test_licenseref_case_variants_use_first_spelling(\n+    license_expression: str, expected: str\n+) -> None:\n+    assert canonicalize_license_expression(license_expression) == expected\n",
+    "fail_to_pass": [
+      "tests/test_licenses.py::test_licenseref_case_variants_use_first_spelling"
+    ],
+    "pass_to_pass": [
+      "tests/test_licenses.py::test_licenseref_plus_suffix_is_invalid"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "pypa__packaging-wheel-build-newline",
+    "repo": "pypa/packaging",
+    "repo_url": "https://github.com/pypa/packaging.git",
+    "commit_url": "https://github.com/pypa/packaging/commit/0625596e502163179b9a82796aee82c178efc16d",
+    "base_commit": "959bb79c06cb883bf1ecd1ddc94a079294907e0f",
+    "fixed_commit": "0625596e502163179b9a82796aee82c178efc16d",
+    "problem_statement": "parse_wheel_filename should reject a build tag containing a newline, including a newline immediately before the next dash and a newline followed by text. Valid wheel filenames with or without a build tag should continue to parse.",
+    "allowed_prefixes": [
+      "src/packaging/"
+    ],
+    "pythonpath_subdirs": [
+      "src"
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/tests/test_utils.py b/tests/test_utils.py\nindex c543089..175c47b 100644\n--- a/tests/test_utils.py\n+++ b/tests/test_utils.py\n@@ -196,6 +196,8 @@ def test_parse_wheel_filename(\n         (\"foobar-1.x-py3-none-any.whl\"),  # Invalid version (`1.x`)\n         # Build number doesn't start with a digit (`abc`)\n         (\"foo-1.0-abc-py3-none-any.whl\"),\n+        (\"foo-1.0-1\\n-py3-none-any.whl\"),  # Newline in build number\n+        (\"foo-1.0-1\\nabc-py3-none-any.whl\"),  # Newline in build number\n         (\"foo-1.0-200-py3-none-any-junk.whl\"),  # Too many dashes (`-junk`)\n         (\"foo-1.0--none-any.whl\"),  # Empty interpreter component\n         (\"foo-1.0-py3-none-.whl\"),  # Empty platform component\n",
+    "fail_to_pass": [
+      "tests/test_utils.py::test_parse_wheel_invalid_filename"
+    ],
+    "pass_to_pass": [
+      "tests/test_utils.py::test_parse_wheel_filename"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "pytest-dev__pluggy-call-extra-order",
+    "repo": "pytest-dev/pluggy",
+    "repo_url": "https://github.com/pytest-dev/pluggy.git",
+    "commit_url": "https://github.com/pytest-dev/pluggy/commit/443fee6d7a30ca694aa2eec77bde4aea9356efa0",
+    "base_commit": "4577b459a9043ba283e0d7a39beeddd627cc54a0",
+    "fixed_commit": "443fee6d7a30ca694aa2eec77bde4aea9356efa0",
+    "problem_statement": "Calling a hook with extra methods should preserve the ordering of wrappers and registered callbacks. When wrappers are present, the extra methods should run after tryfirst non-wrapper callbacks and before normal and trylast callbacks. Wrapper teardown and the returned results should reflect the same execution order.",
+    "allowed_prefixes": [
+      "src/pluggy/"
+    ],
+    "pythonpath_subdirs": [
+      "src"
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/testing/test_hookcaller.py b/testing/test_hookcaller.py\nindex 88ed131..9eb6f97 100644\n--- a/testing/test_hookcaller.py\n+++ b/testing/test_hookcaller.py\n@@ -1,4 +1,5 @@\n from typing import Callable\n+from typing import Generator\n from typing import List\n from typing import Sequence\n from typing import TypeVar\n@@ -448,3 +449,74 @@ def test_hook_conflict(pm: PluginManager) -> None:\n         \"Hook 'conflict' is already registered within namespace \"\n         \"<class 'test_hookcaller.test_hook_conflict.<locals>.Api1'>\"\n     )\n+\n+\n+def test_call_extra_hook_order(hc: HookCaller, addmeth: AddMeth) -> None:\n+    \"\"\"Ensure that call_extra is calling hooks in the right order.\"\"\"\n+    order = []\n+\n+    @addmeth(tryfirst=True)\n+    def method1() -> str:\n+        order.append(\"1\")\n+        return \"1\"\n+\n+    @addmeth()\n+    def method2() -> str:\n+        order.append(\"2\")\n+        return \"2\"\n+\n+    @addmeth(trylast=True)\n+    def method3() -> str:\n+        order.append(\"3\")\n+        return \"3\"\n+\n+    @addmeth(wrapper=True, tryfirst=True)\n+    def method4() -> Generator[None, str, str]:\n+        order.append(\"4pre\")\n+        result = yield\n+        order.append(\"4post\")\n+        return result\n+\n+    @addmeth(wrapper=True)\n+    def method5() -> Generator[None, str, str]:\n+        order.append(\"5pre\")\n+        result = yield\n+        order.append(\"5post\")\n+        return result\n+\n+    @addmeth(wrapper=True, trylast=True)\n+    def method6() -> Generator[None, str, str]:\n+        order.append(\"6pre\")\n+        result = yield\n+        order.append(\"6post\")\n+        return result\n+\n+    def extra1() -> str:\n+        order.append(\"extra1\")\n+        return \"extra1\"\n+\n+    def extra2() -> str:\n+        order.append(\"extra2\")\n+        return \"extra2\"\n+\n+    result = hc.call_extra([extra1, extra2], {\"arg\": \"test\"})\n+    assert order == [\n+        \"4pre\",\n+        \"5pre\",\n+        \"6pre\",\n+        \"1\",\n+        \"extra2\",\n+        \"extra1\",\n+        \"2\",\n+        \"3\",\n+        \"6post\",\n+        \"5post\",\n+        \"4post\",\n+    ]\n+    assert result == [\n+        \"1\",\n+        \"extra2\",\n+        \"extra1\",\n+        \"2\",\n+        \"3\",\n+    ]\n",
+    "fail_to_pass": [
+      "testing/test_hookcaller.py::test_call_extra_hook_order"
+    ],
+    "pass_to_pass": [
+      "testing/test_hookcaller.py::test_adding_wrappers_ordering",
+      "testing/test_hookcaller.py::test_adding_nonwrappers_tryfirst"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "pytest-dev__pluggy-multiple-hook-implementations",
+    "repo": "pytest-dev/pluggy",
+    "repo_url": "https://github.com/pytest-dev/pluggy.git",
+    "commit_url": "https://github.com/pytest-dev/pluggy/commit/20d8143f127a4d7526dbbea441857b4b80ec8bdd",
+    "base_commit": "6e1d0f13a259776bbf137f90bd7ab8b4474f68e7",
+    "fixed_commit": "20d8143f127a4d7526dbbea441857b4b80ec8bdd",
+    "problem_statement": "A plugin can register more than one implementation for one hook specification. Unregistering the plugin must remove every one of its implementations. get_hookcallers should return each distinct caller once even when the plugin implements it more than once.",
+    "allowed_prefixes": [
+      "src/pluggy/"
+    ],
+    "pythonpath_subdirs": [
+      "src"
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/testing/test_pluginmanager.py b/testing/test_pluginmanager.py\nindex f80b1b5..0c70c94 100644\n--- a/testing/test_pluginmanager.py\n+++ b/testing/test_pluginmanager.py\n@@ -814,3 +814,76 @@ def test_check_pending_nonspec_hook(\n         PluginValidationError, match=\"unknown hook 'a_hook' in plugin .*\"\n     ):\n         pm.check_pending()\n+\n+\n+def test_unregister_plugin_with_multi_hookimpls(pm: PluginManager) -> None:\n+    \"\"\"Verify that unregistering a plugin with multiple hookimpls on the\n+    same hook (via specname) removes all of them (#431).\"\"\"\n+\n+    class Api:\n+        @hookspec\n+        def hello(self, arg: object) -> object: ...\n+\n+    pm.add_hookspecs(Api)\n+\n+    class Plugin:\n+        @hookimpl\n+        def hello(self, arg: object) -> int:\n+            return arg + 1  # type: ignore[operator]\n+\n+        @hookimpl(specname=\"hello\")\n+        def hello_again(self, arg: object) -> int:\n+            return arg + 100  # type: ignore[operator]\n+\n+    plugin = Plugin()\n+    pm.register(plugin)\n+\n+    # Both implementations should be registered.\n+    impls = pm.hook.hello.get_hookimpls()\n+    assert len(impls) == 2\n+\n+    # Both implementations should run.\n+    out = pm.hook.hello(arg=3)\n+    assert sorted(out) == [4, 103]\n+\n+    # After unregister, no implementations should remain.\n+    pm.unregister(plugin)\n+    assert pm.hook.hello(arg=3) == []\n+    assert pm.hook.hello.get_hookimpls() == []\n+\n+\n+def test_get_hookcallers_no_duplicates(pm: PluginManager) -> None:\n+    \"\"\"Verify that get_hookcallers does not return duplicate HookCaller\n+    entries when a plugin has multiple hookimpls on the same hook (#431).\"\"\"\n+\n+    class Api:\n+        @hookspec\n+        def hello(self, arg: object) -> object: ...\n+\n+        @hookspec\n+        def goodbye(self, arg: object) -> object: ...\n+\n+    pm.add_hookspecs(Api)\n+\n+    class Plugin:\n+        @hookimpl\n+        def hello(self, arg: object) -> int:\n+            return arg + 1  # type: ignore[operator]\n+\n+        @hookimpl(specname=\"hello\")\n+        def hello_again(self, arg: object) -> int:\n+            return arg + 100  # type: ignore[operator]\n+\n+        @hookimpl\n+        def goodbye(self, arg: object) -> int:\n+            return arg + 200  # type: ignore[operator]\n+\n+    plugin = Plugin()\n+    pm.register(plugin)\n+\n+    hookcallers = pm.get_hookcallers(plugin)\n+    assert hookcallers is not None\n+    # Should return 2 unique callers (hello + goodbye), not 3.\n+    assert len(hookcallers) == 2\n+    caller_names = {hc.name for hc in hookcallers}\n+    assert caller_names == {\"hello\", \"goodbye\"}\n",
+    "fail_to_pass": [
+      "testing/test_pluginmanager.py::test_unregister_plugin_with_multi_hookimpls",
+      "testing/test_pluginmanager.py::test_get_hookcallers_no_duplicates"
+    ],
+    "pass_to_pass": [
+      "testing/test_pluginmanager.py::test_subset_hook_caller"
+    ],
+    "visible_repro_test": null
+  },
+  {
+    "instance_id": "pytest-dev__pluggy-subset-hook-specname",
+    "repo": "pytest-dev/pluggy",
+    "repo_url": "https://github.com/pytest-dev/pluggy.git",
+    "commit_url": "https://github.com/pytest-dev/pluggy/commit/3d5417a4eff449e17e5bb3e1545b63cbf0e0c768",
+    "base_commit": "2e916c21f3e5b60865d3f1f2d6f0932d61c77707",
+    "fixed_commit": "3d5417a4eff449e17e5bb3e1545b63cbf0e0c768",
+    "problem_statement": "A subset hook caller should exclude the named plugin even when that plugin registers an implementation whose Python method name differs from the hook specification name. Other plugins must still participate, and calling the original hook should remain unaffected.",
+    "allowed_prefixes": [
+      "src/pluggy/"
+    ],
+    "pythonpath_subdirs": [
+      "src"
+    ],
+    "test_command": "pytest",
+    "test_patch": "diff --git a/testing/test_pluginmanager.py b/testing/test_pluginmanager.py\nindex 43c2f73..c35d686 100644\n--- a/testing/test_pluginmanager.py\n+++ b/testing/test_pluginmanager.py\n@@ -708,6 +708,44 @@ def test_subset_hook_caller(pm: PluginManager) -> None:\n     assert repr(hc) == \"<_SubsetHookCaller 'he_method1'>\"\n \n \n+def test_subset_hook_caller_with_specname(pm: PluginManager) -> None:\n+    \"\"\"Test that subset_hook_caller doesn't get confused by specname.\"\"\"\n+\n+    class Hooks:\n+        @hookspec\n+        def he_method1(self):\n+            pass\n+\n+        @hookspec\n+        def he_method2(self):\n+            pass\n+\n+    pm.add_hookspecs(Hooks)\n+\n+    class Plugin1:\n+        @hookimpl(specname=\"he_method1\")\n+        def alias(self):\n+            return 1  # pragma: no cover\n+\n+    class Plugin2:\n+        @hookimpl\n+        def he_method1(self):\n+            return 2\n+\n+    class Plugin3:\n+        @hookimpl(specname=\"he_method2\")\n+        def he_method1(self):\n+            return 3  # pragma: no cover\n+\n+    plugin1, plugin2, plugin3 = Plugin1(), Plugin2(), Plugin3()\n+    pm.register(plugin1)\n+    pm.register(plugin2)\n+    pm.register(plugin3)\n+\n+    hc = pm.subset_hook_caller(\"he_method1\", remove_plugins=[plugin1])\n+    assert hc() == [2]\n+\n+\n def test_get_hookimpls(pm: PluginManager) -> None:\n     class Hooks:\n         @hookspec\n",
+    "fail_to_pass": [
+      "testing/test_pluginmanager.py::test_subset_hook_caller_with_specname"
+    ],
+    "pass_to_pass": [
+      "testing/test_pluginmanager.py::test_subset_hook_caller"
+    ],
+    "visible_repro_test": null
+  }
+]

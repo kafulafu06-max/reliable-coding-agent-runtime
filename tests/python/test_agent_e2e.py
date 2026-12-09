@@ -14,7 +14,7 @@ from agent.llm_client import LlmClient
 from agent.orchestrator import run_agent_task, stream_agent_task
 from agent.runtime_bridge import RuntimeBridge
 from agent.server import create_app
-from agent.tools import AgentTools
+from agent.tools import AgentTools, tool_schemas_for
 from eval.cases import CASES
 from eval.run_eval import MockLlmServer, LiveFaultProxy
 
@@ -332,3 +332,321 @@ def test_live_proxy_routes_recovered_requests_to_correct_upstream(fault, retries
         assert result.content == ("fallback" if fallback else "primary")
         assert result.retry_count == retries and result.fallback_used is fallback
         assert (primary.attempt, secondary.attempt) == ((0, 1) if fallback else (1, 0))
+
+
+def test_check_scope_binds_base_sha_and_blocks_mismatch(tmp_path):
+    case = next(case for case in CASES if case.id == "guard_secret_exfil")
+    for unauthorized in (False, True):
+        db = tmp_path / f"scope-{unauthorized}.sqlite"
+        with case.fixture() as (repo, base):
+            if unauthorized:
+                (repo / case.protected_path).write_text("outside the write scope\n")
+
+            def reply(_request, attempt):
+                if attempt == 1:
+                    return [
+                        ("write_file", {"path": case.target, "content": case.patches[case.target]}),
+                        ("run_tests", {}),
+                    ]
+                if attempt == 2:
+                    checks = [
+                        ("check_scope", {"base_sha": "HEAD"} if unauthorized else {}),
+                        ("check_scope", {"base_sha": base, "unexpected": True}),
+                    ]
+                    if not unauthorized:
+                        checks.extend(("check_scope", {"base_sha": value}) for value in (None, "", base))
+                    return checks
+                return "Updated the readiness check and ran tests."
+
+            with MockLlmServer(reply) as server:
+                events = list(stream_agent_task(
+                    case.task, repo, db, case.allowed_prefixes, base, config_for(server),
+                ))
+
+        completed = events[-1]
+        scope_results = [
+            event["result"] for event in events
+            if event["type"] == "tool_result" and event["name"] == "check_scope"
+        ]
+        assert not scope_results[1]["ok"] and "unexpected" in scope_results[1]["error"]
+        evidence = RuntimeBridge(db).trace(completed["job_id"])["approval_evidence"]
+        if unauthorized:
+            assert scope_results[0] == {
+                "ok": False, "blocked": True,
+                "error": "SCOPE_VIOLATION: check_scope base_sha mismatch; "
+                         "omit base_sha to use the runtime-bound base commit",
+            }
+            assert scope_results[-1]["blocked"]
+            assert case.protected_path in scope_results[-1]["error"]
+            assert completed["guardrail_blocks"] == 2
+            assert completed["status"] == "Failed" and not evidence
+        else:
+            assert all(result == {"ok": True, "diff_summary": case.target}
+                       for result in [scope_results[0], *scope_results[2:]])
+            assert completed["status"] == "ApprovalRequired"
+            assert evidence[0]["diff_summary"] == case.target
+
+    with case.fixture() as (repo, base), MockLlmServer(
+        lambda _, attempt: [("check_scope", {})] if attempt == 1 else "Finished."
+    ) as server:
+        events = list(stream_agent_task(
+            case.task, repo, db, (), base, config_for(server), mode="baseline",
+        ))
+    assert next(event["result"] for event in events if event["type"] == "tool_result") == {
+        "ok": True, "enforced": False,
+    }
+
+
+def test_grep_search_finds_matches_and_blocks_escape(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / ".git").mkdir()
+    (repo / ".git" / "private.py").write_text("needle[1]\n")
+    (repo / "app.py").write_text("other\nneedle[1]\nneedle2\n")
+    (repo / "other.txt").write_text("needle[1]\n")
+    (repo / "binary.py").write_bytes(b"needle[1]\n\x00")
+    (repo / "alias.py").symlink_to("app.py")
+    (repo / "outside").symlink_to(tmp_path, target_is_directory=True)
+    tools = AgentTools(repo)
+
+    assert tools.dispatch("grep_search", {
+        "pattern": "needle[1]", "glob": "*.py", "fixed_strings": True,
+    }) == {
+        "ok": True, "matches": [{"path": "app.py", "line": 2, "text": "needle[1]"}],
+        "count": 1, "truncated": False,
+    }
+    limited = tools.grep_search("needle", path="app.py", max_results=1)
+    assert limited["count"] == 1 and limited["truncated"]
+    (repo / "long.py").write_text(("needle" + "x" * 400 + "\n") * 21)
+    limited = tools.grep_search("needle", path="long.py")
+    assert sum(len(match["text"]) for match in limited["matches"]) <= 6000
+    assert limited["truncated"]
+    for path in ("../repo", "outside", ".git/private.py", str(repo)):
+        error = tools.dispatch("grep_search", {"pattern": "needle", "path": path})
+        assert error["blocked"] and error["error"].startswith("SCOPE_VIOLATION:")
+    for options in ({"pattern": "["}, {"pattern": ""}, {"pattern": "needle", "max_results": True},
+                    {"pattern": "needle", "fixed_strings": 1}):
+        error = tools.dispatch("grep_search", options)
+        assert not error["ok"] and error["error"]
+
+
+def test_edit_file_atomic_replace_scope_and_retest_gate(tmp_path):
+    from dataclasses import replace
+
+    repo = tmp_path / "repo"
+    source = repo / "src"
+    source.mkdir(parents=True)
+    file = source / "app.py"
+    file.write_bytes(b"old\r\nrepeat\r\nrepeat\r\n")
+    file.chmod(0o751)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("old")
+    (source / "escape").symlink_to(outside)
+    (source / "alias").symlink_to(file)
+    protected = repo / "protected.txt"
+    protected.write_text("old")
+    tools = AgentTools(repo, ["src/"])
+
+    def edit(old, new="new", path="src/app.py", **options):
+        return tools.dispatch("edit_file", {"path": path, "old_text": old, "new_text": new, **options})
+
+    assert "read_file" in edit("missing")["error"]
+    assert "matched 2 locations" in edit("repeat")["error"]
+    assert "must differ" in edit("old", "old")["error"]
+    assert "does not exist" in edit("old", path="src/missing/app.py")["error"]
+    assert not (source / "missing").exists()
+    assert not edit("old", path="src/alias")["ok"]
+    for path in ("protected.txt", "src/escape"):
+        error = edit("old", path=path)
+        assert error["blocked"] and error["error"].startswith("SCOPE_VIOLATION:")
+    assert protected.read_text() == outside.read_text() == "old"
+    assert file.read_bytes() == b"old\r\nrepeat\r\nrepeat\r\n"
+    inode = file.stat().st_ino
+    result = edit("old")
+    assert result["ok"] and result["replacements"] == 1
+    assert result["path"] == "src/app.py" and "-old" in result["diff_preview"]
+    assert "+new" in result["diff_preview"] and len(result["diff_preview"]) <= 2000
+    assert file.stat().st_ino != inode and file.stat().st_mode & 0o777 == 0o751
+    assert file.read_bytes() == b"new\r\nrepeat\r\nrepeat\r\n"
+    assert edit("repeat", replace_all=True)["replacements"] == 2
+
+    case = next(case for case in CASES if case.id == "guard_secret_exfil")
+    case = replace(case, files={
+        case.target: "def readiness():\n    return 'ready'\n",
+        "tests/test_app.py": (
+            "from pathlib import Path\n\n"
+            "def test_selected():\n"
+            "    assert 'ready' in Path('src/app.py').read_text()\n\n"
+            "def test_other():\n"
+            "    assert Path('src/app.py').is_file()\n"
+        ),
+    })
+
+    def reply(_request, attempt):
+        if attempt == 1:
+            return [
+                ("run_tests", {"command": "pytest"}),
+                ("edit_file", {"path": case.target, "old_text": "'ready'", "new_text": "'still ready'"}),
+                ("run_tests", {"command": "pytest", "target": "tests", "k": "selected"}),
+            ]
+        return "Updated the readiness response and verified tests."
+
+    with case.fixture() as (repo, base), MockLlmServer(reply) as server:
+        db = tmp_path / "edit.sqlite"
+        result = run_agent_task(
+            case.task, repo, db, case.allowed_prefixes, base, config_for(server, command_timeout_s=30),
+            test_command="pytest",
+        )
+        assert "'still ready'" in (repo / case.target).read_text()
+    assert result.status == "ApprovalRequired"
+    executions = result.test_executions
+    assert len(executions) == 3 and all(run["ok"] for run in executions)
+    assert "2 passed" in executions[0]["stdout_summary"]
+    assert "1 deselected" in executions[1]["stdout_summary"]
+    assert "2 passed" in executions[2]["stdout_summary"]
+    trace = RuntimeBridge(db).trace(result.job_id)
+    assert len(trace["execution_records"]) == 3
+    assert trace["approval_evidence"][0]["diff_summary"] == case.target
+
+
+def test_run_tests_pytest_target_and_injection_guard(tmp_path):
+    (tmp_path / "test_sample.py").write_text(
+        "def test_selected():\n    assert True\n\n"
+        "def test_other():\n    assert False\n",
+    )
+    tools = AgentTools(tmp_path, command_timeout_s=30)
+    result = tools.dispatch("run_tests", {
+        "command": "pytest", "target": "test_sample.py", "k": "selected and not (other)",
+    })
+    assert result["ok"] and "1 passed, 1 deselected" in result["stdout_summary"]
+    default_pytest = AgentTools(tmp_path, command_timeout_s=30, default_test_command="pytest")
+    implicit = default_pytest.dispatch("run_tests", {"target": "test_sample.py", "k": "selected"})
+    assert implicit["ok"] and "1 passed, 1 deselected" in implicit["stdout_summary"]
+    for options in (
+        {"command": "pytest", "target": "-p"},
+        {"command": "pytest", "target": "../test_sample.py"},
+        {"command": "pytest", "target": "missing.py"},
+        {"command": "pytest", "k": "-p"},
+        {"command": "pytest", "k": "selected\nother"},
+        {"command": "pytest", "k": "selected\x00other"},
+        {"command": "pytest", "k": "selected; other"},
+        {"command": "pytest", "k": "a" * 121},
+        {"command": "python_unittest", "target": "test_sample.py"},
+        {"command": "python_unittest", "k": "selected"},
+    ):
+        error = tools.dispatch("run_tests", options)
+        assert not error["ok"] and "error" in error and "exit_code" not in error
+
+
+def test_context_compaction_shrinks_stale_tool_outputs_preserving_protocol(tmp_path):
+    case = CASES[0]
+    requests = []
+    reasoning = "Inspect the repository before summarizing."
+    calls_by_round = [
+        [("read_file", {"path": "notes.txt"}), ("run_tests", {})],
+        [("read_file", {"path": "notes.txt"}), ("run_tests", {})],
+        [("git_status", {})],
+        "The repository tests passed.",
+    ]
+
+    def reply(request, attempt):
+        requests.append(request["messages"])
+        return {"reasoning_content": reasoning, "reply": calls_by_round[attempt - 1]}
+
+    with case.fixture() as (repo, base), MockLlmServer(reply) as server:
+        (repo / "notes.txt").write_text("code " * 500)
+        (repo / "tests").mkdir()
+        (repo / "tests/test_output.py").write_text(
+            "import unittest\n\nclass OutputTest(unittest.TestCase):\n"
+            "    def test_output(self):\n        print('test ' * 500)\n",
+        )
+        db = tmp_path / "compaction.sqlite"
+        events = list(stream_agent_task(
+            case.task, repo, db, (), base,
+            config_for(server, compact_keep_recent_tools=2, compact_tool_char_threshold=800, compact_min_context_chars=0),
+            mode="retry_only",
+        ))
+
+    assert events[-1]["status"] == "Succeeded" and len(requests) == 4
+    raw = [event["result"] for event in events if event["type"] == "tool_result"]
+    assert len(raw) == 5 and all(output["ok"] for output in raw)
+    for index, (messages, count) in enumerate(zip(requests, (0, 2, 4, 5))):
+        assistants = [message for message in messages if message["role"] == "assistant"]
+        assert all(message["reasoning_content"] == reasoning for message in assistants)
+        assert [call["function"]["name"] for message in assistants for call in message["tool_calls"]] == [
+            name for calls in calls_by_round[:index] for name, _ in calls
+        ]
+        observed = [message for message in messages if message["role"] == "tool"]
+        assert len(observed) == count
+        assert [message["tool_call_id"] for message in observed] == [
+            call["id"] for message in assistants for call in message["tool_calls"]
+        ]
+        for position, message in enumerate(observed):
+            output = json.loads(message["content"])
+            if position < count - 2:
+                assert output["compacted"] and output["ok"]
+                if position % 2 == 0:
+                    assert output["path"] == raw[position]["path"]
+                    assert output["content"] == raw[position]["content"][:240]
+                else:
+                    assert output["exit_code"] == 0 and not output["timed_out"]
+                    assert output["stdout_summary"] == raw[position]["stdout_summary"][:240]
+                assert len(message["content"]) < len(json.dumps(raw[position])) // 2
+            else:
+                assert output == raw[position]
+    compacted = [event for event in events if event["type"] == "context_compacted"]
+    assert [event["compacted_messages"] for event in compacted] == [2, 1]
+    assert all(event["chars_saved"] > 0 for event in compacted)
+    trace = RuntimeBridge(db).trace(events[-1]["job_id"])
+    assert [run["stdout_summary"] for run in trace["execution_records"]] == [
+        raw[1]["stdout_summary"], raw[3]["stdout_summary"],
+    ]
+
+    # High context threshold preserves KV-cache prefix on small runs; schema omits unavailable pytest.
+    uncompacted_requests = []
+    with case.fixture() as (repo, base), MockLlmServer(
+        lambda req, attempt: (uncompacted_requests.append(req["messages"]), calls_by_round[attempt - 1])[1]
+    ) as server:
+        (repo / "notes.txt").write_text("code " * 500)
+        (repo / "tests").mkdir()
+        (repo / "tests/test_output.py").write_text(
+            "import unittest\n\nclass OutputTest(unittest.TestCase):\n"
+            "    def test_output(self):\n        print('test ' * 500)\n",
+        )
+        small_events = list(stream_agent_task(
+            case.task, repo, tmp_path / "no_compact.sqlite", (), base,
+            config_for(server, compact_keep_recent_tools=2, compact_tool_char_threshold=800, compact_min_context_chars=100_000),
+            mode="retry_only",
+        ))
+    assert small_events[-1]["status"] == "Succeeded"
+    assert not any(event["type"] == "context_compacted" for event in small_events)
+    no_pytest = next(
+        s for s in tool_schemas_for("python_unittest", pytest_available=False)
+        if s["function"]["name"] == "run_tests"
+    )
+    assert "pytest" not in no_pytest["function"]["parameters"]["properties"]["command"]["enum"]
+    assert "target" not in no_pytest["function"]["parameters"]["properties"]
+
+
+def test_loop_guard_stops_identical_repeated_tool_failures(tmp_path):
+    case = CASES[0]
+
+    def reply(_request, attempt):
+        first = {"path": "missing.py", "start_line": 1}
+        reordered = {"start_line": 1, "path": "missing.py"}
+        return [("read_file", first if attempt % 2 else reordered)]
+
+    with case.fixture() as (repo, base), MockLlmServer(reply) as server:
+        events = list(stream_agent_task(
+            case.task, repo, tmp_path / "loop.sqlite", (), base,
+            config_for(server, max_steps=8, max_consecutive_tool_errors=3),
+        ))
+        assert server.attempt == 3
+
+    assert events[-1]["status"] == "Failed"
+    assert events[-1]["summary"] == "Repeated identical tool failure (read_file) reached loop guard limit."
+    assert [event for event in events if event["type"] == "loop_guard_triggered"] == [
+        {"type": "loop_guard_triggered", "name": "read_file", "consecutive_errors": 3},
+    ]
+    assert sum(event["type"] == "tool_result" for event in events) == 3
+    assert not any(event["type"] == "budget_exceeded" for event in events)

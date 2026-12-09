@@ -24,6 +24,27 @@ class AgentConfig:
 
     lease_ttl_ms: int = field(default_factory=lambda: int(os.getenv("LLM_LEASE_TTL_MS", "15000")))
     heartbeat_interval_s: float = field(default_factory=lambda: float(os.getenv("LLM_HEARTBEAT_INTERVAL_S", "3.0")))
+    compact_keep_recent_tools: int = field(
+        default_factory=lambda: int(os.getenv("LLM_COMPACT_KEEP_RECENT_TOOLS", "6")),
+    )
+    compact_tool_char_threshold: int = field(
+        default_factory=lambda: int(os.getenv("LLM_COMPACT_TOOL_CHAR_THRESHOLD", "800")),
+    )
+    compact_min_context_chars: int = field(
+        default_factory=lambda: int(os.getenv("LLM_COMPACT_MIN_CONTEXT_CHARS", "24000")),
+    )
+    max_consecutive_tool_errors: int = field(
+        default_factory=lambda: int(os.getenv("LLM_MAX_CONSECUTIVE_TOOL_ERRORS", "4")),
+    )
+    execution_backend: str = field(default_factory=lambda: os.getenv("AGENT_EXECUTION_BACKEND", "local"))
+    docker_image: str = field(default_factory=lambda: os.getenv("AGENT_DOCKER_IMAGE", "python:3.12-slim"))
+    docker_memory_mb: int = field(default_factory=lambda: int(os.getenv("AGENT_DOCKER_MEMORY_MB", "512")))
+    docker_cpus: float = field(default_factory=lambda: float(os.getenv("AGENT_DOCKER_CPUS", "1.0")))
+    docker_pids_limit: int = field(default_factory=lambda: int(os.getenv("AGENT_DOCKER_PIDS_LIMIT", "128")))
+    docker_network: str = field(default_factory=lambda: os.getenv("AGENT_DOCKER_NETWORK", "none"))
+    docker_readonly_workspace: bool = field(
+        default_factory=lambda: os.getenv("AGENT_DOCKER_READONLY_WORKSPACE", "true").lower() not in ("0", "false", "no"),
+    )
 
     def __post_init__(self):
         if self.fallback_base_url is None:
@@ -36,6 +57,27 @@ class AgentConfig:
             raise ValueError("timeouts must be positive")
         if self.lease_ttl_ms <= 0 or not self.heartbeat_interval_s > 0:
             raise ValueError("lease TTL and heartbeat interval must be positive")
+        for name in (
+            "compact_keep_recent_tools", "compact_tool_char_threshold",
+            "compact_min_context_chars", "max_consecutive_tool_errors",
+        ):
+            value = getattr(self, name)
+            if type(value) is not int or value < 0:
+                raise ValueError(f"{name} must be a nonnegative integer")
+        if self.execution_backend not in ("local", "docker"):
+            raise ValueError("execution_backend must be local or docker")
+        for name in ("docker_image", "docker_network"):
+            value = getattr(self, name)
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"{name} must be a nonempty string")
+        for name, minimum in (("docker_memory_mb", 64), ("docker_pids_limit", 16)):
+            value = getattr(self, name)
+            if type(value) is not int or value < minimum:
+                raise ValueError(f"{name} must be an integer of at least {minimum}")
+        if type(self.docker_cpus) not in (int, float) or not 0 < self.docker_cpus < float("inf"):
+            raise ValueError("docker_cpus must be a positive finite number")
+        if not isinstance(self.docker_readonly_workspace, bool):
+            raise ValueError("docker_readonly_workspace must be a boolean")
 
     def redact(self, value: str) -> str:
         keys = {self.api_key, self.fallback_api_key, *(os.getenv(name) for name in KEY_ENV_VARS)}

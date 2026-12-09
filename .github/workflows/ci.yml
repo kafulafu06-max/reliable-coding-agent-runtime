@@ -26,5 +26,6 @@ jobs:
           python-version: "3.12"
       - run: python -m pip install -e ".[dev]"
       - run: cargo build
+      - run: docker pull python:3.12-slim
       - run: pytest tests/python -v
       - run: python eval/run_eval.py --mode mock --out-json "${{ runner.temp }}/mock_results.json" --out-md "${{ runner.temp }}/mock_report.md"
